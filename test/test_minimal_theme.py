@@ -351,6 +351,24 @@ class TestCompactNumbers:
             == "98k+20k · 12k"
         )
 
+    def test_token_usage_parts_split_context_and_output_lines(self) -> None:
+        issue_example = (
+            "Input: 2 | Output: 364 | Cache Creation: 20012 | Cache Read: 97521"
+        )
+        assert minimal_theme.compact_token_usage_parts(issue_example) == (
+            "98k+20k",
+            "364",
+        )
+        assert minimal_theme.compact_token_usage_parts(
+            "Input: 3 | Output: 1400 | Cache Creation: 1000"
+        ) == ("+1k", "1.4k")
+        assert minimal_theme.compact_token_usage_parts("Input: 25 | Output: 120") == (
+            "25",
+            "120",
+        )
+        assert minimal_theme.compact_token_usage_parts(None) == ("", "")
+        assert minimal_theme.compact_token_usage_parts("no numbers") == ("", "")
+
     def test_token_usage_tooltip_explains_the_compact_figures(self) -> None:
         issue_example = (
             "Input: 2 | Output: 364 | Cache Creation: 20012 | Cache Read: 97521"
@@ -446,7 +464,9 @@ class TestMinimalPage:
         )
         assert "<span class='mn-time'>15:50:07</span>" in html
         assert (
-            "<span class='mn-tok' title='Input 25 · output 120'>25 · 120</span>" in html
+            "<span class='mn-tok' title='Input 25 · output 120'>25</span>"
+            "<span class='mn-tok mn-tok-out' title='Input 25 · output 120'>120</span>"
+            in html
         )
         assert "class='mn-title mn-generic'" in html
         # Call line: emoji and tool name hidden (kept for search), path shown.
