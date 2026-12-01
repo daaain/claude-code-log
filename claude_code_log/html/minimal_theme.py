@@ -259,19 +259,20 @@ def _gutter_count(value: int) -> str:
     return compact_count(value, decimal_threshold=10)
 
 
-def compact_token_usage(token_usage: Optional[str]) -> str:
-    """Compact token usage while keeping cache reuse and new input distinct.
+def compact_token_usage_parts(token_usage: Optional[str]) -> tuple[str, str]:
+    """Context and output figures for the minimal gutter, as two lines.
 
     ``Cache Read`` is shown before the ``+`` and ``Input`` plus ``Cache
-    Creation`` after it, so ``98k+20k · 364`` means about 98k reused tokens
-    and 20k new input tokens, with 364 output tokens. A leading ``+`` marks
-    a turn that created cache without reading any.
+    Creation`` after it, so a context line of ``98k+20k`` with ``364`` below
+    it means about 98k reused tokens and 20k new input tokens, with 364
+    output tokens. A leading ``+`` marks a turn that created cache without
+    reading any.
     """
     if not token_usage:
-        return ""
+        return "", ""
     parts = _token_parts(token_usage)
     if not parts:
-        return ""
+        return "", ""
     cache_read = parts.get("cache read", 0)
     cache_creation = parts.get("cache creation", 0)
     new_input = parts.get("input", 0) + cache_creation
@@ -282,7 +283,13 @@ def compact_token_usage(token_usage: Optional[str]) -> str:
         context = f"+{_gutter_count(new_input)}"
     else:
         context = _gutter_count(cache_read + new_input)
-    return f"{context} · {_gutter_count(total_out)}"
+    return context, _gutter_count(total_out)
+
+
+def compact_token_usage(token_usage: Optional[str]) -> str:
+    """The two gutter figures joined for one-line contexts (tests, fallback)."""
+    context, out = compact_token_usage_parts(token_usage)
+    return f"{context} · {out}" if context else ""
 
 
 def token_usage_tooltip(token_usage: Optional[str]) -> str:
