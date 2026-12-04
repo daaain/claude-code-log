@@ -99,6 +99,25 @@ def test_api_ping(server: ArchiveServer) -> None:
     assert headers.get("Cache-Control") == "no-store"
 
 
+@pytest.mark.parametrize("endpoint", ["/api/search?q=hello", "/api/projects"])
+def test_archive_queries_explain_how_to_rebuild_a_corrupt_cache(
+    archive: Path, endpoint: str
+) -> None:
+    import json
+
+    from claude_code_log.api import SearchApi
+
+    db = archive / "cache.db"
+    db.write_bytes(b"not a SQLite database" * 100)
+    with ArchiveServer(archive, api_routes=SearchApi(db).routes(), port=0) as srv:
+        status, body, _ = _get(srv.url + endpoint)
+
+    assert status == 400
+    message = json.loads(body)["error"]
+    assert "cache database is unreadable" in message
+    assert "--no-convert" in message
+
+
 def test_unknown_api_endpoint_is_404_json_not_a_file_lookup(
     server: ArchiveServer,
 ) -> None:
