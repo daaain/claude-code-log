@@ -312,14 +312,16 @@ A pure function of (DOM, lane modes), in `relayout()`:
 
 `dag-split` marks a tool pair whose halves are separated by interleaved rows
 (a synchronous spawn and its result): both halves then show their own gutter
-and dot. `dag-alone` marks the shown half of a pair that relays its token
-figures to its last half (a Thinking + Assistant turn, `.mn-tok-pair`) while
-the filter or a search hides the other half: a first half alone keeps its own
-figures in a gutter of its own height, a last half alone becomes a row of its
-own (time, role, dot) with the relayed copy, at every width. The engine reads
-each card's hiding classes anyway; a sibling `:has()` reading them instead
-restyled the previous node's subtree on every filter and search change (an
-Assistant toggle on a 1,134-card page went from ~96ms to ~181ms).
+and dot. `dag-alone` marks the shown half of a pair whose other half the
+filter or a search hides, and makes it a row of its own: a first half's
+gutter takes its own height instead of hanging into the hidden half's (and
+over the next row), and a last half gets its own gutter and dot, as a split
+one does. A Thinking + Assistant pair's token figures (`.mn-tok-pair`) stay
+on whichever half shows, at every width. The engine reads each card's
+hiding classes anyway; a sibling `:has()` reading them instead restyled the
+previous node's subtree on every filter and search change (an Assistant
+toggle on a 1,134-card page went from ~96ms to ~181ms). Triples
+(`pair_middle`) are left as they are.
 
 ## 4. Ownership and triggers
 

@@ -474,7 +474,7 @@ body.theme-minimal {
 @media (min-width: 641px) {
     .theme-minimal
         #transcript
-        .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split)
+        .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
         > .header
         > .header-info {
         padding-top: 1.85em;

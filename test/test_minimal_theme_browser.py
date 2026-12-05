@@ -653,6 +653,57 @@ class TestRowLayout:
         assert shown["role"]
         assert shown["tokBottom"] <= shown["nextTop"]
 
+    @pytest.mark.parametrize("width", [1200, 400])
+    @pytest.mark.parametrize("gone", ["first", "last"])
+    def test_a_tool_pair_half_shown_alone_is_a_row_of_its_own(
+        self, page: Page, tmp_path: Path, gone: str, width: int
+    ) -> None:
+        """Any pair, not only one with token figures: a search that hides one
+        half of a tool call + result leaves the other a row of its own. The
+        call's gutter (time over role) used to hang into the hidden result's
+        and so over the next row; a result shown alone had no time, role or
+        dot at all."""
+        page.set_viewport_size({"width": width, "height": 800})
+        page.goto(_render(tmp_path, REPRESENTATIVE).as_uri())
+        page.wait_for_function("window.claudeLogDag && window.claudeLogDag.timing()")
+        pair = page.evaluate(
+            """(gone) => {
+                const first = [...document.querySelectorAll(
+                    '#transcript .message.tool_use.pair_first')].find(f => {
+                    const next = f.parentElement.nextElementSibling;
+                    return next && next.querySelector(':scope > .message.pair_last');
+                });
+                const last = first.parentElement.nextElementSibling
+                    .querySelector(':scope > .message.pair_last');
+                (gone === 'first' ? first : last).classList.add('search-hidden');
+                return [first.id, last.id];
+            }""",
+            gone,
+        )
+        kept = pair[1] if gone == "first" else pair[0]
+        expect(page.locator(f"#{kept}")).to_have_class(re.compile(r"\bdag-alone\b"))
+        shown = page.evaluate(
+            """(id) => {
+                const card = document.getElementById(id);
+                const cards = [...document.querySelectorAll('#transcript .message')]
+                    .filter(m => m.getClientRects().length);
+                const next = cards[cards.indexOf(card) + 1];
+                const kids = el => [...el.querySelectorAll(':scope > .header > .header-info > *')]
+                    .filter(c => c.getClientRects().length && c.textContent.trim());
+                const own = kids(card);
+                return {
+                    role: own.some(c => c.matches('.mn-role')),
+                    time: own.some(c => c.matches('.timestamp-row')),
+                    dot: getComputedStyle(card, '::before').display !== 'none',
+                    bottom: Math.max(...own.map(c => c.getBoundingClientRect().bottom)),
+                    nextTop: next ? Math.min(...kids(next).map(c => c.getBoundingClientRect().top)) : Infinity,
+                };
+            }""",
+            kept,
+        )
+        assert shown["role"] and shown["time"] and shown["dot"], shown
+        assert shown["bottom"] <= shown["nextTop"], shown
+
     @pytest.mark.parametrize("source", [REPRESENTATIVE, EDGE_CASES, SIDECHAIN])
     def test_no_horizontal_scroll_at_phone_width(
         self, page: Page, tmp_path: Path, source: Path

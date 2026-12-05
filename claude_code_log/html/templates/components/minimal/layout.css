@@ -450,10 +450,11 @@
     display: none;
 }
 
-/* A Thinking + Assistant pair with one half hidden by the filter or a
-   search: the engine marks the shown half `dag-alone` (minimal_dag.js).
-   Shown alone, the last half is a row of its own (time, role, dot), with
-   the pair's token figures, which are otherwise on the hidden first. */
+/* A pair with one half hidden by the filter or a search: the engine marks
+   the shown half `dag-alone` (minimal_dag.js). Shown alone, the last half
+   is a row of its own (time, role, dot), as a split pair's is (dag.css),
+   with a Thinking + Assistant pair's token figures, which are otherwise
+   on the hidden first. */
 .theme-minimal #transcript .message.pair_last.dag-alone {
     padding-top: 3px;
 }
@@ -515,6 +516,8 @@
         height: 1.85em;
     }
 
+    /* A first half shown alone has no half below to hang into: its gutter
+       takes its own height rather than run into the next row. */
     .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
         height: auto;
     }
@@ -599,7 +602,7 @@
     pointer-events: none;
 }
 
-.theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split)::after,
+.theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)::after,
 .theme-minimal #transcript .message.dag-cfirst::after,
 .theme-minimal
     #transcript

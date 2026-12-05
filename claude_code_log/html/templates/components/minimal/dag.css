@@ -865,7 +865,10 @@ body.theme-minimal.dag-wide
 /* A row shared with a taller card in another column would leave a gap
    between a tool call and its output: the call half sits at the bottom of
    its row instead, on top of its output (the gap goes above the step). */
-.theme-minimal .mn-stage.dag-on.dag-cols #transcript .message:is(.pair_first, .pair_middle):not(.dag-split) {
+.theme-minimal
+    .mn-stage.dag-on.dag-cols
+    #transcript
+    .message:is(.pair_first, .pair_middle):not(.dag-split, .dag-alone) {
     align-self: end;
 }
 
