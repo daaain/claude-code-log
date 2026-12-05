@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-from .cache import get_library_version
+from .cache import get_library_version, is_corrupt_database_error
 from .search import (
     DEFAULT_SEARCH_FIELDS,
     SEARCH_FIELDS,
@@ -43,6 +45,20 @@ def _int_param(params: dict[str, str], name: str, default: int) -> int:
         return int(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+@contextmanager
+def _report_unreadable_cache() -> Iterator[None]:
+    """Give archive readers the recovery step when a SQLite read detects corruption."""
+    try:
+        yield
+    except sqlite3.DatabaseError as exc:
+        if not is_corrupt_database_error(exc):
+            raise
+        raise ValueError(
+            "The cache database is unreadable. Restart the server without "
+            "--no-convert to rebuild the cache."
+        ) from exc
 
 
 class SearchApi:
@@ -87,6 +103,7 @@ class SearchApi:
             "index": status.as_dict(),
         }
 
+    @_report_unreadable_cache()
     def projects(self, _params: dict[str, str]) -> dict[str, Any]:
         """Project list for the filter dropdown, newest activity first."""
         rows = self.connection().execute(
@@ -118,6 +135,7 @@ class SearchApi:
                 return int(row[0])
         return None
 
+    @_report_unreadable_cache()
     def search(self, params: dict[str, str]) -> dict[str, Any]:
         query = params.get("q", "").strip()
         if not query:
