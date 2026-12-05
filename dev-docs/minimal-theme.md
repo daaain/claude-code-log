@@ -293,7 +293,7 @@ A pure function of (DOM, lane modes), in `relayout()`:
 6. **Write** (MutationObserver disconnected; the only layout read,
    the viewport width, happens before it): engine classes (`dag-hidden`,
    `dag-entry`, `dag-block`, `dag-owner`, `dag-in`, `dag-sN`, `dag-lc-x`,
-   `dag-split`, `dag-col`, `dag-colin`, `dag-ack`) diffed per element; `grid-row`,
+   `dag-split`, `dag-alone`, `dag-col`, `dag-colin`, `dag-ack`) diffed per element; `grid-row`,
    `grid-column` and `--dag-tag` only when changed; `--dag-slots` (the rail
    column widens by one `--dag-step` per slot) and `--dag-cols` on the
    stage (and `dag-panes` for phone columns), `dag-wide` / `--dag-min` /
@@ -312,7 +312,16 @@ A pure function of (DOM, lane modes), in `relayout()`:
 
 `dag-split` marks a tool pair whose halves are separated by interleaved rows
 (a synchronous spawn and its result): both halves then show their own gutter
-and dot.
+and dot. `dag-alone` marks the shown half of a pair whose other half the
+filter or a search hides, and makes it a row of its own: a first half's
+gutter takes its own height instead of hanging into the hidden half's (and
+over the next row), and a last half gets its own gutter and dot, as a split
+one does. A Thinking + Assistant pair's token figures (`.mn-tok-pair`) stay
+on whichever half shows, at every width. The engine reads each card's
+hiding classes anyway; a sibling `:has()` reading them instead restyled the
+previous node's subtree on every filter and search change (an Assistant
+toggle on a 1,134-card page went from ~96ms to ~181ms). Triples
+(`pair_middle`) are left as they are.
 
 ## 4. Ownership and triggers
 
@@ -890,16 +899,19 @@ other of the same origin.
 
 **Index** (`index_rows.html`, `mn_project_row`). One row per project
 instead of a card: the name (a link to the combined transcript) and dim
-mono metadata — sessions (else files), messages, tokens in / out
-(`token_totals`, the transcript header's split), the date range
+mono metadata — sessions (else files), messages, tokens `new · out`
+(`token_totals`: new is input + cache creation; cache reads, which count
+the same context again each turn, are left to the tooltip), the date range
 (`project_when`; the files' last modification without one). The full
 classic figures are the metadata's `title`. A project with sessions is a
 `<details>` whose summary is the row; opening it lists the sessions newest
 first (`index_sessions`) in the transcript's row language: a gutter with
 the first message's date and time, a user-coloured dot on a rail (each
 row's background draws its piece of the hairline), then title, first
-prompt and `id · msgs`. The header's meta line sums the archive the same
-way; the classic summary cards are not rendered. The session finder
+prompt and `id · msgs · peak · new · out` (peak: the largest context one
+main-thread turn sent, left out where unknown). The header's meta line
+sums the archive the same way as a project row (`new · out`); the classic
+summary cards are not rendered. The session finder
 (`components/search.html`, unchanged) keeps working because the rows keep
 its hooks (`.project-card`, `.project-name a`, `.project-stats`,
 `.session-link` with `.session-preview` / `.session-link-meta`); it sits

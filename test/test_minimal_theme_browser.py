@@ -53,6 +53,62 @@ def _render(tmp_path: Path, source: Path, name: str = "minimal.html") -> Path:
     return out
 
 
+def _short_thinking_pair_jsonl(thought: str) -> str:
+    """A prompt, a one-line thought paired with a one-line reply (the
+    issue #405 usage), then the next prompt."""
+    import json
+
+    def entry(uuid: str, parent: str | None, ts: str, kind: str, **rest: object):
+        return {
+            "type": kind,
+            "uuid": uuid,
+            "parentUuid": parent,
+            "sessionId": "sess-short-pair",
+            "timestamp": f"2026-11-01T10:00:{ts}Z",
+            "isSidechain": False,
+            "userType": "external",
+            "cwd": "/tmp/p",
+            "version": "2.0.0",
+            **rest,
+        }
+
+    def user(uuid: str, parent: str | None, ts: str, text: str):
+        content = [{"type": "text", "text": text}]
+        return entry(
+            uuid, parent, ts, "user", message={"role": "user", "content": content}
+        )
+
+    def assistant(uuid: str, parent: str, ts: str, block: dict[str, str]):
+        usage = {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 20012,
+            "cache_read_input_tokens": 97521,
+            "output_tokens": 364,
+        }
+        message = {
+            "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4",
+            "content": [block],
+            "usage": usage,
+        }
+        return entry(uuid, parent, ts, "assistant", requestId="req-1", message=message)
+
+    rows = [
+        user("u1", None, "00", "hello there"),
+        assistant(
+            "t1",
+            "u1",
+            "05",
+            {"type": "thinking", "thinking": thought, "signature": "x"},
+        ),
+        assistant("a1", "t1", "06", {"type": "text", "text": "Ok."}),
+        user("u2", "a1", "10", "next prompt"),
+    ]
+    return "\n".join(json.dumps(row) for row in rows) + "\n"
+
+
 def _open(page: Page, path: Path) -> None:
     """Load a page with no stored colour-scheme choice.
 
@@ -492,6 +548,210 @@ class TestRowLayout:
             }"""
         )
         assert boxes[0] <= boxes[1]
+
+    # A redacted thought has no text at all: its card is ~3px tall.
+    @pytest.mark.parametrize("thought", ["short", ""])
+    def test_a_short_thinking_pairs_tokens_stay_out_of_the_next_row(
+        self, page: Page, tmp_path: Path, thought: str
+    ) -> None:
+        """A pair's first-half gutter hangs into its last half. With the
+        pair's two token lines that made four, more than a short Thinking +
+        reply is tall: the output figure printed over the next row's time.
+        Wide, the figures sit in the last half's gutter, which grows to fit;
+        on a phone they stay on the first half's line, joined by a ``·``."""
+        source = tmp_path / "short_thinking.jsonl"
+        source.write_text(_short_thinking_pair_jsonl(thought), encoding="utf-8")
+        page.goto(_render(tmp_path, source).as_uri())
+        measure = """() => {
+            const cards = [...document.querySelectorAll('#transcript .message')]
+                .filter(m => m.getClientRects().length);
+            const i = cards.findIndex(m => m.matches('.thinking.pair_first'));
+            const shown = el => [...el.querySelectorAll('.header-info > *')]
+                .filter(c => c.getClientRects().length && c.textContent.trim());
+            const toks = [cards[i], cards[i + 1]].flatMap(m =>
+                shown(m).filter(c => c.matches('.mn-tok')));
+            const next = cards[i + 2];
+            return {
+                toks: toks.map(t => [t.textContent, t.closest('.message').classList.contains('pair_last')]),
+                tokBottom: Math.max(...toks.map(t => t.getBoundingClientRect().bottom)),
+                nextTop: Math.min(...shown(next).map(c => c.getBoundingClientRect().top)),
+                roleBottom: cards[i].querySelector('.mn-role').getBoundingClientRect().bottom,
+                tokTop: Math.min(...toks.map(t => t.getBoundingClientRect().top)),
+                dot: getComputedStyle(toks[toks.length - 1], '::before').content,
+            };
+        }"""
+        wide = page.evaluate(measure)
+        assert wide["toks"] == [["98k+20k", True], ["364", True]]
+        assert wide["tokBottom"] <= wide["nextTop"]
+        # …and below the pair's own role, which hangs into the same gutter.
+        assert wide["roleBottom"] <= wide["tokTop"] + 1
+
+        page.set_viewport_size({"width": 400, "height": 800})
+        phone = page.evaluate(measure)
+        assert phone["toks"] == [["98k+20k", False], ["364", False]]
+        assert phone["dot"] == '"· "'
+
+    @pytest.mark.parametrize("branches", ["main", "interleaved", "columns"])
+    @pytest.mark.parametrize("width", [1200, 400])
+    @pytest.mark.parametrize(
+        "hide", ["reply-filter", "reply-search", "thought-filter", "thought-search"]
+    )
+    def test_a_half_shown_alone_keeps_its_pairs_tokens(
+        self, page: Page, tmp_path: Path, hide: str, width: int, branches: str
+    ) -> None:
+        """With one half of a Thinking + reply pair hidden (its type's
+        filter off, or a search that misses it), the shown half carries the
+        pair's figures, once, without running into the next row: a thought
+        alone keeps its own, in a gutter of its own height; a reply alone
+        becomes a row of its own (time, role, dot) with the relayed copy.
+        The engine marks the shown half (``dag-alone``), so no rule has to
+        read the other half's state."""
+        source = tmp_path / "short_thinking.jsonl"
+        source.write_text(_short_thinking_pair_jsonl("short"), encoding="utf-8")
+        page.set_viewport_size({"width": width, "height": 800})
+        page.goto(_render(tmp_path, source).as_uri())
+        page.evaluate(
+            "(b) => localStorage.setItem('claude-code-log:branches', b)", branches
+        )
+        page.reload()
+        page.wait_for_function("window.claudeLogDag && window.claudeLogDag.timing()")
+        gone, kept = (
+            ("assistant", "thinking")
+            if hide.startswith("reply")
+            else ("thinking", "assistant")
+        )
+        if hide.endswith("filter"):
+            page.click("#filterMessages")
+            page.click(f'.filter-toggle[data-type="{gone}"]')
+        else:  # what a search that misses one half leaves on it
+            page.evaluate(
+                f"document.querySelector('#transcript .message.{gone}')"
+                ".classList.add('search-hidden')"
+            )
+        expect(page.locator(f"#transcript .message.{gone}")).to_be_hidden()
+        expect(page.locator(f"#transcript .message.{kept}")).to_have_class(
+            re.compile(r"\bdag-alone\b")
+        )
+        shown = page.evaluate(
+            """(kept) => {
+                const cards = [...document.querySelectorAll('#transcript .message')]
+                    .filter(m => m.getClientRects().length);
+                const i = cards.findIndex(m => m.matches('.' + kept));
+                const shown = el => [...el.querySelectorAll('.header-info > *')]
+                    .filter(c => c.getClientRects().length && c.textContent.trim());
+                const toks = shown(cards[i]).filter(c => c.matches('.mn-tok'));
+                return {
+                    toks: toks.map(t => t.textContent),
+                    role: shown(cards[i]).some(c => c.matches('.mn-role')),
+                    tokBottom: Math.max(...toks.map(t => t.getBoundingClientRect().bottom)),
+                    nextTop: Math.min(...shown(cards[i + 1]).map(c => c.getBoundingClientRect().top)),
+                };
+            }""",
+            kept,
+        )
+        assert shown["toks"] == ["98k+20k", "364"]
+        assert shown["role"]
+        assert shown["tokBottom"] <= shown["nextTop"]
+
+    # Where the pair sits: the main line; inside a sub-agent lane
+    # interleaved with it (``dag-in``, whose lane tag rules in dag.css the
+    # mark exempts); inside a sub-agent's column (``dag-col``); and an error
+    # result, whose gutter is a pill.
+    @pytest.mark.parametrize(
+        "where",
+        [
+            ("main", "representative_messages.jsonl", "main", ".tool_use", ""),
+            ("lane", "nested_agents", "interleaved", ".tool_use.dag-in", ""),
+            ("column", "nested_agents", "columns", ".tool_use.dag-col", ""),
+            ("error", "edge_cases.jsonl", "main", ".tool_use", ".error"),
+        ],
+        ids=lambda w: w[0],
+    )
+    @pytest.mark.parametrize("width", [1200, 400])
+    @pytest.mark.parametrize("gone", ["first", "last"])
+    def test_a_tool_pair_half_shown_alone_is_a_row_of_its_own(
+        self,
+        page: Page,
+        tmp_path: Path,
+        gone: str,
+        width: int,
+        where: tuple[str, str, str, str, str],
+    ) -> None:
+        """Any pair, not only one with token figures: a search that hides one
+        half of a tool call + result leaves the other a row of its own, with
+        its time, role and dot, clear of the next row. The call's gutter used
+        to hang into the hidden result's and so over the next row; a result
+        shown alone had no time, role or dot at all (an error one, its pill
+        only)."""
+        _, name, branches, first_sel, last_sel = where
+        source = TEST_DATA / name
+        if source.is_dir():
+            from claude_code_log.converter import load_directory_transcripts
+            from claude_code_log.html.renderer import HtmlRenderer
+
+            entries, tree = load_directory_transcripts(source, silent=True)
+            renderer = HtmlRenderer()
+            renderer.theme = "minimal"
+            out = tmp_path / "lanes.html"
+            out.write_text(
+                renderer.generate(entries, "L", output_dir=tmp_path, session_tree=tree),
+                encoding="utf-8",
+            )
+        else:
+            out = _render(tmp_path, source)
+        page.set_viewport_size({"width": width, "height": 800})
+        page.goto(out.as_uri())
+        page.evaluate(
+            "(b) => localStorage.setItem('claude-code-log:branches', b)", branches
+        )
+        page.reload()
+        page.wait_for_function("window.claudeLogDag && window.claudeLogDag.timing()")
+        pair = page.evaluate(
+            """([gone, firstSel, lastSel]) => {
+                const shown = el => el.getClientRects().length > 0;
+                const partner = f => {
+                    const next = f.parentElement.nextElementSibling;
+                    return next && next.querySelector(':scope > .message.pair_last' + lastSel);
+                };
+                const first = [...document.querySelectorAll(
+                    '#transcript .message.pair_first' + firstSel)]
+                    .find(f => shown(f) && partner(f) && shown(partner(f)));
+                const last = partner(first);
+                (gone === 'first' ? first : last).classList.add('search-hidden');
+                return [first.id, last.id];
+            }""",
+            [gone, first_sel, last_sel],
+        )
+        kept = pair[1] if gone == "first" else pair[0]
+        expect(page.locator(f"#{kept}")).to_have_class(re.compile(r"\bdag-alone\b"))
+        shown = page.evaluate(
+            """(id) => {
+                const card = document.getElementById(id);
+                const kids = el => [...el.querySelectorAll(':scope > .header > .header-info > *')]
+                    .filter(c => c.getClientRects().length && c.textContent.trim());
+                const own = kids(card);
+                const box = card.getBoundingClientRect();
+                // The next row in the same column (columns sit side by side).
+                const below = [...document.querySelectorAll('#transcript .message')]
+                    .filter(m => m !== card && m.getClientRects().length)
+                    .filter(m => {
+                        const r = m.getBoundingClientRect();
+                        return r.top >= box.top + 1 && r.left < box.right && r.right > box.left;
+                    })
+                    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                const tops = below.length ? kids(below[0]).map(c => c.getBoundingClientRect().top) : [];
+                return {
+                    role: own.some(c => c.matches('.mn-role')),
+                    time: own.some(c => c.matches('.timestamp-row')),
+                    dot: getComputedStyle(card, '::before').display !== 'none',
+                    bottom: Math.max(...own.map(c => c.getBoundingClientRect().bottom)),
+                    nextTop: tops.length ? Math.min(...tops) : Infinity,
+                };
+            }""",
+            kept,
+        )
+        assert shown["role"] and shown["time"] and shown["dot"], shown
+        assert shown["bottom"] <= shown["nextTop"], shown
 
     @pytest.mark.parametrize("source", [REPRESENTATIVE, EDGE_CASES, SIDECHAIN])
     def test_no_horizontal_scroll_at_phone_width(

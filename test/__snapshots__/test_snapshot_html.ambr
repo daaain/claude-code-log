@@ -24905,7 +24905,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -31573,7 +31574,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -32332,6 +32334,14 @@
       color: var(--muted);
   }
   
+  /* A pair's token figures, repeated in its last half's gutter for the wide
+     layout (below). Hidden elsewhere — on a phone, on a pair split apart
+     (dag-split), on a first half shown alone — where the first half's own
+     copy shows; a last half shown alone shows it at every width (below). */
+  .theme-minimal #transcript .mn-tok-pair {
+      display: none;
+  }
+  
   .theme-minimal #transcript .message > .debug-info {
       grid-column: 3;
       grid-row: 2;
@@ -32369,6 +32379,27 @@
       display: none;
   }
   
+  /* A pair with one half hidden by the filter or a search: the engine marks
+     the shown half `dag-alone` (minimal_dag.js). Shown alone, the last half
+     is a row of its own (time, role, dot), as a split pair's is (dag.css),
+     with a Thinking + Assistant pair's token figures, which are otherwise
+     on the hidden first. */
+  .theme-minimal #transcript .message.pair_last.dag-alone {
+      padding-top: 3px;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+      display: flex;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone::before {
+      display: block;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+      display: inline;
+  }
+  
   /* The call half's gutter (time over role) is two lines; the call itself is
      usually one. Left to size the row, the gutter held the output box ~15px
      below its call. Instead it adds no height and hangs into the next half's
@@ -32390,6 +32421,60 @@
          without moving it. */
       .theme-minimal #transcript .message.pair_first::before {
           margin-bottom: calc(-0.7em - 3.5px);
+      }
+  
+      /* A Thinking + Assistant pair's token figures make that hanging gutter
+         four lines, and a short pair is shorter than that: the figures ran
+         into the next row's time. They move to the last half's gutter
+         instead, one line down — under the time and role hanging into it —
+         and that row grows to fit them if it must (as the lane tag does in
+         dag.css). Not while the reply is hidden: a first half shown alone
+         (dag-alone) keeps its own figures, in a gutter of its own height. */
+      .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
+          display: none;
+      }
+  
+      /* …which assumes the first half is at least a line tall. A redacted
+         thought has no text and is not, so its pair's figures landed on its
+         own role; with figures to place, the hanging gutter keeps one line. */
+      .theme-minimal
+          #transcript
+          .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
+          height: 1.85em;
+      }
+  
+      /* A first half shown alone has no half below to hang into: its gutter
+         takes its own height rather than run into the next row. */
+      .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
+          height: auto;
+      }
+  
+      .theme-minimal #transcript .message.pair_first.dag-alone::before {
+          margin-bottom: 0;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info {
+          display: flex;
+          padding-top: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info
+          > :not(.mn-tok-pair) {
+          display: none;
+      }
+  
+      .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
+          display: inline;
       }
   }
   
@@ -32446,7 +32531,7 @@
       pointer-events: none;
   }
   
-  .theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split)::after,
+  .theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)::after,
   .theme-minimal #transcript .message.dag-cfirst::after,
   .theme-minimal
       #transcript
@@ -33046,6 +33131,12 @@
           padding-left: 4px;
       }
   
+      /* On one line the two token figures need their separator back:
+         `98k+20k · 364`, not two loose numbers. */
+      .theme-minimal #transcript .mn-tok-out::before {
+          content: "· ";
+      }
+  
       .theme-minimal #transcript .mn-role {
           padding-right: 0;
           padding-left: calc(var(--ic) + var(--ic-gap));
@@ -33514,7 +33605,9 @@
   
   /* Error pill in the gutter (mockup: `error` pill under the time). A paired
      tool_result drops its gutter (layout.css); an error one keeps the role
-     label alone, as a pill, so the failure is visible in the gutter column. */
+     label alone, as a pill, so the failure is visible in the gutter column.
+     A result that is a row of its own (its call split off by other rows,
+     dag-split, or hidden, dag-alone) keeps its time over the pill too. */
   .theme-minimal #transcript .message.tool_result.error .mn-role,
   .theme-minimal #transcript .message.system-error .mn-role {
       margin-top: 1px;
@@ -33556,7 +33649,7 @@
   
   .theme-minimal
       #transcript
-      .message.tool_result.error:is(.pair_middle, .pair_last)
+      .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
       > .header
       > .header-info
       > :not(.mn-role) {
@@ -33568,7 +33661,7 @@
   @media (min-width: 641px) {
       .theme-minimal
           #transcript
-          .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           padding-top: 1.85em;
@@ -35060,12 +35153,13 @@
      row's own gutter (an error pill) or the next row's. The tag moves to the
      result half's gutter instead, one gutter line down: time and role from
      the call, then the tag (and an error pill) from the result, which grows
-     its row if it must rather than overlap the next. Wide layout only. */
+     its row if it must rather than overlap the next. Wide layout only; a
+     half shown alone (dag-alone, layout.css) keeps its own. */
   @media (min-width: 641px) {
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.pair_first:not(.dag-split)
+          .message.dag-in.pair_first:not(.dag-split, .dag-alone)
           > .header
           > .header-info::after {
           content: none;
@@ -35074,7 +35168,7 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           display: flex;
@@ -35084,14 +35178,14 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
           > .header
           > .header-info
-          > *,
+          > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info
           > :not(.mn-role) {
@@ -35635,7 +35729,10 @@
   /* A row shared with a taller card in another column would leave a gap
      between a tool call and its output: the call half sits at the bottom of
      its row instead, on top of its output (the gap goes above the step). */
-  .theme-minimal .mn-stage.dag-on.dag-cols #transcript .message:is(.pair_first, .pair_middle):not(.dag-split) {
+  .theme-minimal
+      .mn-stage.dag-on.dag-cols
+      #transcript
+      .message:is(.pair_first, .pair_middle):not(.dag-split, .dag-alone) {
       align-self: end;
   }
   
@@ -42225,6 +42322,23 @@
                   });
               });
           }
+          // A pair with one half hidden by the filter or a search: the shown
+          // half is a row of its own (layout.css) — a first half's gutter no
+          // longer hangs into the next row, a last half gets its own gutter
+          // and dot, and a Thinking + Assistant pair's token figures stay on
+          // whichever half shows. Set here rather than read by a sibling
+          // `:has()`, which restyled the previous node's subtree on every
+          // filter and search change.
+          model.seqs.forEach(function (seq) {
+              for (let i = 1; i < seq.length; i++) {
+                  const first = seq[i - 1];
+                  const last = seq[i];
+                  if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                  if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                  if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                  want(first.hidden ? last.el : first.el, 'dag-alone');
+              }
+          });
   
           // The one layout read before the writes (setView's width).
           const view = tracks.length ? document.documentElement.clientWidth : 0;
@@ -47784,7 +47898,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -48543,6 +48658,14 @@
       color: var(--muted);
   }
   
+  /* A pair's token figures, repeated in its last half's gutter for the wide
+     layout (below). Hidden elsewhere — on a phone, on a pair split apart
+     (dag-split), on a first half shown alone — where the first half's own
+     copy shows; a last half shown alone shows it at every width (below). */
+  .theme-minimal #transcript .mn-tok-pair {
+      display: none;
+  }
+  
   .theme-minimal #transcript .message > .debug-info {
       grid-column: 3;
       grid-row: 2;
@@ -48580,6 +48703,27 @@
       display: none;
   }
   
+  /* A pair with one half hidden by the filter or a search: the engine marks
+     the shown half `dag-alone` (minimal_dag.js). Shown alone, the last half
+     is a row of its own (time, role, dot), as a split pair's is (dag.css),
+     with a Thinking + Assistant pair's token figures, which are otherwise
+     on the hidden first. */
+  .theme-minimal #transcript .message.pair_last.dag-alone {
+      padding-top: 3px;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+      display: flex;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone::before {
+      display: block;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+      display: inline;
+  }
+  
   /* The call half's gutter (time over role) is two lines; the call itself is
      usually one. Left to size the row, the gutter held the output box ~15px
      below its call. Instead it adds no height and hangs into the next half's
@@ -48601,6 +48745,60 @@
          without moving it. */
       .theme-minimal #transcript .message.pair_first::before {
           margin-bottom: calc(-0.7em - 3.5px);
+      }
+  
+      /* A Thinking + Assistant pair's token figures make that hanging gutter
+         four lines, and a short pair is shorter than that: the figures ran
+         into the next row's time. They move to the last half's gutter
+         instead, one line down — under the time and role hanging into it —
+         and that row grows to fit them if it must (as the lane tag does in
+         dag.css). Not while the reply is hidden: a first half shown alone
+         (dag-alone) keeps its own figures, in a gutter of its own height. */
+      .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
+          display: none;
+      }
+  
+      /* …which assumes the first half is at least a line tall. A redacted
+         thought has no text and is not, so its pair's figures landed on its
+         own role; with figures to place, the hanging gutter keeps one line. */
+      .theme-minimal
+          #transcript
+          .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
+          height: 1.85em;
+      }
+  
+      /* A first half shown alone has no half below to hang into: its gutter
+         takes its own height rather than run into the next row. */
+      .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
+          height: auto;
+      }
+  
+      .theme-minimal #transcript .message.pair_first.dag-alone::before {
+          margin-bottom: 0;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info {
+          display: flex;
+          padding-top: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info
+          > :not(.mn-tok-pair) {
+          display: none;
+      }
+  
+      .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
+          display: inline;
       }
   }
   
@@ -48657,7 +48855,7 @@
       pointer-events: none;
   }
   
-  .theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split)::after,
+  .theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)::after,
   .theme-minimal #transcript .message.dag-cfirst::after,
   .theme-minimal
       #transcript
@@ -49257,6 +49455,12 @@
           padding-left: 4px;
       }
   
+      /* On one line the two token figures need their separator back:
+         `98k+20k · 364`, not two loose numbers. */
+      .theme-minimal #transcript .mn-tok-out::before {
+          content: "· ";
+      }
+  
       .theme-minimal #transcript .mn-role {
           padding-right: 0;
           padding-left: calc(var(--ic) + var(--ic-gap));
@@ -49725,7 +49929,9 @@
   
   /* Error pill in the gutter (mockup: `error` pill under the time). A paired
      tool_result drops its gutter (layout.css); an error one keeps the role
-     label alone, as a pill, so the failure is visible in the gutter column. */
+     label alone, as a pill, so the failure is visible in the gutter column.
+     A result that is a row of its own (its call split off by other rows,
+     dag-split, or hidden, dag-alone) keeps its time over the pill too. */
   .theme-minimal #transcript .message.tool_result.error .mn-role,
   .theme-minimal #transcript .message.system-error .mn-role {
       margin-top: 1px;
@@ -49767,7 +49973,7 @@
   
   .theme-minimal
       #transcript
-      .message.tool_result.error:is(.pair_middle, .pair_last)
+      .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
       > .header
       > .header-info
       > :not(.mn-role) {
@@ -49779,7 +49985,7 @@
   @media (min-width: 641px) {
       .theme-minimal
           #transcript
-          .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           padding-top: 1.85em;
@@ -51271,12 +51477,13 @@
      row's own gutter (an error pill) or the next row's. The tag moves to the
      result half's gutter instead, one gutter line down: time and role from
      the call, then the tag (and an error pill) from the result, which grows
-     its row if it must rather than overlap the next. Wide layout only. */
+     its row if it must rather than overlap the next. Wide layout only; a
+     half shown alone (dag-alone, layout.css) keeps its own. */
   @media (min-width: 641px) {
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.pair_first:not(.dag-split)
+          .message.dag-in.pair_first:not(.dag-split, .dag-alone)
           > .header
           > .header-info::after {
           content: none;
@@ -51285,7 +51492,7 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           display: flex;
@@ -51295,14 +51502,14 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
           > .header
           > .header-info
-          > *,
+          > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info
           > :not(.mn-role) {
@@ -51846,7 +52053,10 @@
   /* A row shared with a taller card in another column would leave a gap
      between a tool call and its output: the call half sits at the bottom of
      its row instead, on top of its output (the gap goes above the step). */
-  .theme-minimal .mn-stage.dag-on.dag-cols #transcript .message:is(.pair_first, .pair_middle):not(.dag-split) {
+  .theme-minimal
+      .mn-stage.dag-on.dag-cols
+      #transcript
+      .message:is(.pair_first, .pair_middle):not(.dag-split, .dag-alone) {
       align-self: end;
   }
   
@@ -59003,6 +59213,23 @@
                   });
               });
           }
+          // A pair with one half hidden by the filter or a search: the shown
+          // half is a row of its own (layout.css) — a first half's gutter no
+          // longer hangs into the next row, a last half gets its own gutter
+          // and dot, and a Thinking + Assistant pair's token figures stay on
+          // whichever half shows. Set here rather than read by a sibling
+          // `:has()`, which restyled the previous node's subtree on every
+          // filter and search change.
+          model.seqs.forEach(function (seq) {
+              for (let i = 1; i < seq.length; i++) {
+                  const first = seq[i - 1];
+                  const last = seq[i];
+                  if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                  if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                  if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                  want(first.hidden ? last.el : first.el, 'dag-alone');
+              }
+          });
   
           // The one layout read before the writes (setView's width).
           const view = tracks.length ? document.documentElement.clientWidth : 0;
@@ -61290,7 +61517,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -62505,7 +62733,7 @@
   </head>
   
   <body class='theme-minimal mn-page mn-index'>
-      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - alpha</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
+      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - alpha</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
               <button type='button' class='on' data-mn-theme='auto' aria-pressed='true' aria-label='Follow system' title='Follow system'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' aria-hidden='true'><circle cx='8' cy='8' r='5.5'></circle><path d='M8 2.5a5.5 5.5 0 0 1 0 11z' fill='currentColor'></path></svg></button>
               <button type='button' data-mn-theme='light' aria-pressed='false' aria-label='Light' title='Light'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><circle cx='8' cy='8' r='3'></circle><path d='M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1'></path></svg></button>
               <button type='button' data-mn-theme='dark' aria-pressed='false' aria-label='Dark' title='Dark'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round' aria-hidden='true'><path d='M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z'></path></svg></button>
@@ -63701,7 +63929,7 @@
           
           <div class='project-card mn-project'>
               <details class='mn-pdetails'><summary class='mn-prow'><span class='project-name'><a href='./-Users-test-project-alpha/combined_transcripts.html'>alpha</a></span>
-              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
+              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
               </summary>
               <div class='mn-sessions'>
                   <a class='session-link mn-srow' href='./-Users-test-project-alpha/session-session-abc12345.html'><span class='mn-sgut' title='2025-01-15 10:00:00 (UTC)'><span class='mn-sd'></span><span class='mn-st'></span></span><span class='mn-sbody'><span class='session-link-title'>Test session summary</span><span class='session-preview'>Hello, this is a test</span><span class='session-link-meta'>session- · 10 msgs</span></span></a>
@@ -65385,7 +65613,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -66600,7 +66829,7 @@
   </head>
   
   <body class='theme-minimal mn-page mn-index'>
-      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects</h1><span class='mn-smeta'>3 projects · 9 files · 86 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-16T10:00:00Z'>2025-01-01 – 2025-01-16</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
+      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects</h1><span class='mn-smeta'>3 projects · 9 files · 86 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-16T10:00:00Z'>2025-01-01 – 2025-01-16</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
               <button type='button' class='on' data-mn-theme='auto' aria-pressed='true' aria-label='Follow system' title='Follow system'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' aria-hidden='true'><circle cx='8' cy='8' r='5.5'></circle><path d='M8 2.5a5.5 5.5 0 0 1 0 11z' fill='currentColor'></path></svg></button>
               <button type='button' data-mn-theme='light' aria-pressed='false' aria-label='Light' title='Light'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><circle cx='8' cy='8' r='3'></circle><path d='M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1'></path></svg></button>
               <button type='button' data-mn-theme='dark' aria-pressed='false' aria-label='Dark' title='Dark'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round' aria-hidden='true'><path d='M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z'></path></svg></button>
@@ -67796,7 +68025,7 @@
           
           <div class='project-card mn-project'>
               <details class='mn-pdetails'><summary class='mn-prow'><span class='project-name'><a href='./-Users-test-project-alpha/combined_transcripts.html'>alpha</a></span>
-              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
+              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
               </summary>
               <div class='mn-sessions'>
                   <a class='session-link mn-srow' href='./-Users-test-project-alpha/session-session-abc12345.html'><span class='mn-sgut' title='2025-01-15 10:00:00 (UTC)'><span class='mn-sd'></span><span class='mn-st'></span></span><span class='mn-sbody'><span class='session-link-title'>Test session summary</span><span class='session-preview'>Hello, this is a test</span><span class='session-link-meta'>session- · 10 msgs</span></span></a>
@@ -69496,7 +69725,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -70711,7 +70941,7 @@
   </head>
   
   <body class='theme-minimal mn-page mn-index'>
-      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - test</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
+      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - test</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
               <button type='button' class='on' data-mn-theme='auto' aria-pressed='true' aria-label='Follow system' title='Follow system'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' aria-hidden='true'><circle cx='8' cy='8' r='5.5'></circle><path d='M8 2.5a5.5 5.5 0 0 1 0 11z' fill='currentColor'></path></svg></button>
               <button type='button' data-mn-theme='light' aria-pressed='false' aria-label='Light' title='Light'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><circle cx='8' cy='8' r='3'></circle><path d='M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1'></path></svg></button>
               <button type='button' data-mn-theme='dark' aria-pressed='false' aria-label='Dark' title='Dark'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round' aria-hidden='true'><path d='M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z'></path></svg></button>
@@ -71909,7 +72139,7 @@
           <li class='project-tree-leaf'>
               <div class='project-card mn-project'>
               <details class='mn-pdetails'><summary class='mn-prow'><span class='project-name'><a href='./-Users-test-project-alpha/combined_transcripts.html'>alpha</a></span>
-              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>2 sessions · 42 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
+              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>2 sessions · 42 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
               <span class='project-teams mn-pextra'>teams <code>blue</code> <code>red</code></span>
               </summary>
               <div class='mn-sessions'>
@@ -76895,7 +77125,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -77654,6 +77885,14 @@
       color: var(--muted);
   }
   
+  /* A pair's token figures, repeated in its last half's gutter for the wide
+     layout (below). Hidden elsewhere — on a phone, on a pair split apart
+     (dag-split), on a first half shown alone — where the first half's own
+     copy shows; a last half shown alone shows it at every width (below). */
+  .theme-minimal #transcript .mn-tok-pair {
+      display: none;
+  }
+  
   .theme-minimal #transcript .message > .debug-info {
       grid-column: 3;
       grid-row: 2;
@@ -77691,6 +77930,27 @@
       display: none;
   }
   
+  /* A pair with one half hidden by the filter or a search: the engine marks
+     the shown half `dag-alone` (minimal_dag.js). Shown alone, the last half
+     is a row of its own (time, role, dot), as a split pair's is (dag.css),
+     with a Thinking + Assistant pair's token figures, which are otherwise
+     on the hidden first. */
+  .theme-minimal #transcript .message.pair_last.dag-alone {
+      padding-top: 3px;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+      display: flex;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone::before {
+      display: block;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+      display: inline;
+  }
+  
   /* The call half's gutter (time over role) is two lines; the call itself is
      usually one. Left to size the row, the gutter held the output box ~15px
      below its call. Instead it adds no height and hangs into the next half's
@@ -77712,6 +77972,60 @@
          without moving it. */
       .theme-minimal #transcript .message.pair_first::before {
           margin-bottom: calc(-0.7em - 3.5px);
+      }
+  
+      /* A Thinking + Assistant pair's token figures make that hanging gutter
+         four lines, and a short pair is shorter than that: the figures ran
+         into the next row's time. They move to the last half's gutter
+         instead, one line down — under the time and role hanging into it —
+         and that row grows to fit them if it must (as the lane tag does in
+         dag.css). Not while the reply is hidden: a first half shown alone
+         (dag-alone) keeps its own figures, in a gutter of its own height. */
+      .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
+          display: none;
+      }
+  
+      /* …which assumes the first half is at least a line tall. A redacted
+         thought has no text and is not, so its pair's figures landed on its
+         own role; with figures to place, the hanging gutter keeps one line. */
+      .theme-minimal
+          #transcript
+          .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
+          height: 1.85em;
+      }
+  
+      /* A first half shown alone has no half below to hang into: its gutter
+         takes its own height rather than run into the next row. */
+      .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
+          height: auto;
+      }
+  
+      .theme-minimal #transcript .message.pair_first.dag-alone::before {
+          margin-bottom: 0;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info {
+          display: flex;
+          padding-top: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info
+          > :not(.mn-tok-pair) {
+          display: none;
+      }
+  
+      .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
+          display: inline;
       }
   }
   
@@ -77768,7 +78082,7 @@
       pointer-events: none;
   }
   
-  .theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split)::after,
+  .theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)::after,
   .theme-minimal #transcript .message.dag-cfirst::after,
   .theme-minimal
       #transcript
@@ -78368,6 +78682,12 @@
           padding-left: 4px;
       }
   
+      /* On one line the two token figures need their separator back:
+         `98k+20k · 364`, not two loose numbers. */
+      .theme-minimal #transcript .mn-tok-out::before {
+          content: "· ";
+      }
+  
       .theme-minimal #transcript .mn-role {
           padding-right: 0;
           padding-left: calc(var(--ic) + var(--ic-gap));
@@ -78836,7 +79156,9 @@
   
   /* Error pill in the gutter (mockup: `error` pill under the time). A paired
      tool_result drops its gutter (layout.css); an error one keeps the role
-     label alone, as a pill, so the failure is visible in the gutter column. */
+     label alone, as a pill, so the failure is visible in the gutter column.
+     A result that is a row of its own (its call split off by other rows,
+     dag-split, or hidden, dag-alone) keeps its time over the pill too. */
   .theme-minimal #transcript .message.tool_result.error .mn-role,
   .theme-minimal #transcript .message.system-error .mn-role {
       margin-top: 1px;
@@ -78878,7 +79200,7 @@
   
   .theme-minimal
       #transcript
-      .message.tool_result.error:is(.pair_middle, .pair_last)
+      .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
       > .header
       > .header-info
       > :not(.mn-role) {
@@ -78890,7 +79212,7 @@
   @media (min-width: 641px) {
       .theme-minimal
           #transcript
-          .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           padding-top: 1.85em;
@@ -80382,12 +80704,13 @@
      row's own gutter (an error pill) or the next row's. The tag moves to the
      result half's gutter instead, one gutter line down: time and role from
      the call, then the tag (and an error pill) from the result, which grows
-     its row if it must rather than overlap the next. Wide layout only. */
+     its row if it must rather than overlap the next. Wide layout only; a
+     half shown alone (dag-alone, layout.css) keeps its own. */
   @media (min-width: 641px) {
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.pair_first:not(.dag-split)
+          .message.dag-in.pair_first:not(.dag-split, .dag-alone)
           > .header
           > .header-info::after {
           content: none;
@@ -80396,7 +80719,7 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           display: flex;
@@ -80406,14 +80729,14 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
           > .header
           > .header-info
-          > *,
+          > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info
           > :not(.mn-role) {
@@ -80957,7 +81280,10 @@
   /* A row shared with a taller card in another column would leave a gap
      between a tool call and its output: the call half sits at the bottom of
      its row instead, on top of its output (the gap goes above the step). */
-  .theme-minimal .mn-stage.dag-on.dag-cols #transcript .message:is(.pair_first, .pair_middle):not(.dag-split) {
+  .theme-minimal
+      .mn-stage.dag-on.dag-cols
+      #transcript
+      .message:is(.pair_first, .pair_middle):not(.dag-split, .dag-alone) {
       align-self: end;
   }
   
@@ -81120,7 +81446,7 @@
       </script>
   
       <header class='mn-top'>
-      <div class='mn-title-row'><h1 id="title">Test Transcript</h1><span class='mn-pill' title='Main agent model'>claude-3-sonnet-20240229</span><span class='mn-smeta'>test_ses · 2025-07-03 15:50:07 - 2025-07-03 16:10:07 · 11 msgs · 218 in · 445 out</span></div>
+      <div class='mn-title-row'><h1 id="title">Test Transcript</h1><span class='mn-pill' title='Main agent model'>claude-3-sonnet-20240229</span><span class='mn-smeta'>test_ses · 2025-07-03 15:50:07 - 2025-07-03 16:10:07 · 11 msgs · 78 peak · 218 new · 445 out</span></div>
       </header>
       <nav class='mn-toolbar' aria-label='Transcript tools'>
           <div class='mn-seg mn-depth' role='group' aria-label='Fold depth'>
@@ -87663,6 +87989,23 @@
                   });
               });
           }
+          // A pair with one half hidden by the filter or a search: the shown
+          // half is a row of its own (layout.css) — a first half's gutter no
+          // longer hangs into the next row, a last half gets its own gutter
+          // and dot, and a Thinking + Assistant pair's token figures stay on
+          // whichever half shows. Set here rather than read by a sibling
+          // `:has()`, which restyled the previous node's subtree on every
+          // filter and search change.
+          model.seqs.forEach(function (seq) {
+              for (let i = 1; i < seq.length; i++) {
+                  const first = seq[i - 1];
+                  const last = seq[i];
+                  if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                  if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                  if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                  want(first.hidden ? last.el : first.el, 'dag-alone');
+              }
+          });
   
           // The one layout read before the writes (setView's width).
           const view = tracks.length ? document.documentElement.clientWidth : 0;

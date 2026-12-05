@@ -289,12 +289,13 @@
    row's own gutter (an error pill) or the next row's. The tag moves to the
    result half's gutter instead, one gutter line down: time and role from
    the call, then the tag (and an error pill) from the result, which grows
-   its row if it must rather than overlap the next. Wide layout only. */
+   its row if it must rather than overlap the next. Wide layout only; a
+   half shown alone (dag-alone, layout.css) keeps its own. */
 @media (min-width: 641px) {
     .theme-minimal
         .mn-stage.dag-on
         #transcript
-        .message.dag-in.pair_first:not(.dag-split)
+        .message.dag-in.pair_first:not(.dag-split, .dag-alone)
         > .header
         > .header-info::after {
         content: none;
@@ -303,7 +304,7 @@
     .theme-minimal
         .mn-stage.dag-on
         #transcript
-        .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+        .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
         > .header
         > .header-info {
         display: flex;
@@ -313,14 +314,14 @@
     .theme-minimal
         .mn-stage.dag-on
         #transcript
-        .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+        .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
         > .header
         > .header-info
-        > *,
+        > :not(.mn-tok-pair),
     .theme-minimal
         .mn-stage.dag-on
         #transcript
-        .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+        .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
         > .header
         > .header-info
         > :not(.mn-role) {
@@ -864,7 +865,10 @@ body.theme-minimal.dag-wide
 /* A row shared with a taller card in another column would leave a gap
    between a tool call and its output: the call half sits at the bottom of
    its row instead, on top of its output (the gap goes above the step). */
-.theme-minimal .mn-stage.dag-on.dag-cols #transcript .message:is(.pair_first, .pair_middle):not(.dag-split) {
+.theme-minimal
+    .mn-stage.dag-on.dag-cols
+    #transcript
+    .message:is(.pair_first, .pair_middle):not(.dag-split, .dag-alone) {
     align-self: end;
 }
 

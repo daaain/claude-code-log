@@ -118,6 +118,11 @@ class CachedFileState(BaseModel):
     row_fingerprints: List[bytes] = []
 
 
+def _row_peak(row: sqlite3.Row) -> Optional[int]:
+    """A session row's ``peak_context_tokens`` (``None`` when unknown)."""
+    return row["peak_context_tokens"] if "peak_context_tokens" in row.keys() else None
+
+
 class SessionCacheData(BaseModel):
     """Cached session-level information."""
 
@@ -136,6 +141,12 @@ class SessionCacheData(BaseModel):
     total_output_tokens: int = 0
     total_cache_creation_tokens: int = 0
     total_cache_read_tokens: int = 0
+    # Migration 019: the largest context one main-thread turn sent (input +
+    # cache creation + cache read); the migration fills it for every
+    # session already cached. ``None`` is unknown — a session with no
+    # usage, or a provider (Codex) that reports only cumulative totals —
+    # and is not shown, never read as a zero.
+    peak_context_tokens: Optional[int] = None
     # Teammates feature — set when the session was active in a team.
     # First non-None ``teamName`` of any entry in the session.
     team_name: Optional[str] = None
@@ -2918,8 +2929,9 @@ class CacheManager:
                         message_count, first_user_message, cwd,
                         total_input_tokens, total_output_tokens,
                         total_cache_creation_tokens, total_cache_read_tokens,
-                        team_name, ai_title, hidden, residual_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        team_name, ai_title, hidden, residual_count,
+                        peak_context_tokens
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(project_id, session_id) DO UPDATE SET
                         summary = excluded.summary,
                         first_timestamp = excluded.first_timestamp,
@@ -2934,7 +2946,8 @@ class CacheManager:
                         team_name = excluded.team_name,
                         ai_title = excluded.ai_title,
                         hidden = excluded.hidden,
-                        residual_count = excluded.residual_count
+                        residual_count = excluded.residual_count,
+                        peak_context_tokens = excluded.peak_context_tokens
                     """,
                     (
                         self._project_id,
@@ -2957,6 +2970,7 @@ class CacheManager:
                         scrub_surrogates(data.ai_title),
                         1 if data.hidden else 0,
                         data.residual_count or 0,
+                        data.peak_context_tokens,
                     ),
                 )
 
@@ -3444,6 +3458,7 @@ class CacheManager:
                     total_output_tokens=row["total_output_tokens"],
                     total_cache_creation_tokens=row["total_cache_creation_tokens"],
                     total_cache_read_tokens=row["total_cache_read_tokens"],
+                    peak_context_tokens=_row_peak(row),
                     team_name=row["team_name"] if "team_name" in row.keys() else None,
                     hidden=bool(row["hidden"]),
                     residual_count=row["residual_count"],
@@ -3711,6 +3726,7 @@ class CacheManager:
                     total_output_tokens=row["total_output_tokens"],
                     total_cache_creation_tokens=row["total_cache_creation_tokens"],
                     total_cache_read_tokens=row["total_cache_read_tokens"],
+                    peak_context_tokens=_row_peak(row),
                     team_name=row["team_name"] if "team_name" in row.keys() else None,
                 )
 
@@ -4182,6 +4198,7 @@ class CacheManager:
                         total_output_tokens=row["total_output_tokens"],
                         total_cache_creation_tokens=row["total_cache_creation_tokens"],
                         total_cache_read_tokens=row["total_cache_read_tokens"],
+                        peak_context_tokens=_row_peak(row),
                         team_name=row["team_name"]
                         if "team_name" in row.keys()
                         else None,

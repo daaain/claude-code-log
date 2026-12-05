@@ -244,16 +244,6 @@ def _token_parts(summary: str) -> dict[str, int]:
     }
 
 
-def _in_out(parts: dict[str, int]) -> tuple[int, int]:
-    """Context size in (input + cache creation + cache read), and output."""
-    total_in = (
-        parts.get("input", 0)
-        + parts.get("cache creation", 0)
-        + parts.get("cache read", 0)
-    )
-    return total_in, parts.get("output", 0)
-
-
 def _gutter_count(value: int) -> str:
     """Compact gutter number: one decimal below 10k, rounded above it."""
     return compact_count(value, decimal_threshold=10)
@@ -266,7 +256,8 @@ def compact_token_usage_parts(token_usage: Optional[str]) -> tuple[str, str]:
     Creation`` after it, so a context line of ``98k+20k`` with ``364`` below
     it means about 98k reused tokens and 20k new input tokens, with 364
     output tokens. A leading ``+`` marks a turn that created cache without
-    reading any.
+    reading any, a ``+0`` one that read it and added nothing, and a bare
+    number a turn with no cache at all.
     """
     if not token_usage:
         return "", ""
@@ -277,19 +268,13 @@ def compact_token_usage_parts(token_usage: Optional[str]) -> tuple[str, str]:
     cache_creation = parts.get("cache creation", 0)
     new_input = parts.get("input", 0) + cache_creation
     total_out = parts.get("output", 0)
-    if cache_read and new_input:
+    if cache_read:
         context = f"{_gutter_count(cache_read)}+{_gutter_count(new_input)}"
-    elif new_input and cache_creation:
+    elif cache_creation:
         context = f"+{_gutter_count(new_input)}"
     else:
-        context = _gutter_count(cache_read + new_input)
+        context = _gutter_count(new_input)
     return context, _gutter_count(total_out)
-
-
-def compact_token_usage(token_usage: Optional[str]) -> str:
-    """The two gutter figures joined for one-line contexts (tests, fallback)."""
-    context, out = compact_token_usage_parts(token_usage)
-    return f"{context} · {out}" if context else ""
 
 
 def token_usage_tooltip(token_usage: Optional[str]) -> str:
@@ -369,23 +354,12 @@ def page_meta(
             parts.append(str(page_stats["date_range"]))
         if page_stats.get("message_count"):
             parts.append(f"{page_stats['message_count']} msgs")
-        token_source = str(page_stats.get("token_summary") or "")
+        parts.extend(_token_figures([page_stats]))
     else:
         count = sum(int(s.get("message_count") or 0) for s in real)
         if count:
             parts.append(f"{count} msgs")
-        token_source = " | ".join(str(s.get("token_summary") or "") for s in real)
-
-    totals: dict[str, int] = {}
-    # A multi-session summary repeats the same labels once per session.
-    for name, number in _TOKEN_PART.findall(token_source):
-        key = name.strip().lower()
-        totals[key] = totals.get(key, 0) + int(number.replace(",", ""))
-    total_in, total_out = _in_out(totals)
-    if total_in:
-        parts.append(f"{compact_count(total_in)} in")
-    if total_out:
-        parts.append(f"{compact_count(total_out)} out")
+        parts.extend(_token_figures(real))
     return parts
 
 
@@ -555,18 +529,38 @@ def project_when(project: Any) -> Optional[dict[str, str]]:
     return found
 
 
-def token_totals(
-    input_tokens: int, output_tokens: int, cache_creation: int, cache_read: int
-) -> list[str]:
-    """``["1.2M in", "48k out"]``: context consumed (input + cache) and output,
-    as the transcript header's meta line counts them (``page_meta``)."""
-    total_in = int(input_tokens or 0) + int(cache_creation or 0) + int(cache_read or 0)
+def token_totals(peak: Optional[int], new_input: int, output: int) -> list[str]:
+    """``["183k peak", "283k new", "155k out"]``, leaving out what is zero.
+
+    *Peak* is the largest context one turn sent — how full the context got.
+    *New* is the input that did not come from the cache (uncached input
+    plus cache creation): what the conversation added. Summed cache reads
+    are not shown: every turn reads the same context again, so their total
+    says how long a session ran, not how big it got. The classic figures,
+    cache reads included, stay in the tooltips.
+    """
     parts: list[str] = []
-    if total_in:
-        parts.append(f"{compact_count(total_in)} in")
-    if output_tokens:
-        parts.append(f"{compact_count(int(output_tokens))} out")
+    if peak:
+        parts.append(f"{compact_count(int(peak))} peak")
+    if new_input:
+        parts.append(f"{compact_count(int(new_input))} new")
+    if output:
+        parts.append(f"{compact_count(int(output))} out")
     return parts
+
+
+def _token_figures(entries: Iterable[dict[str, Any]]) -> list[str]:
+    """``token_totals`` over session-nav, index or page-stats dicts: the
+    largest known peak, the summed new input and output."""
+    peaks: list[int] = []
+    new_input = output = 0
+    for entry in entries:
+        if entry.get("peak_context_tokens"):
+            peaks.append(int(entry["peak_context_tokens"]))
+        new_input += int(entry.get("total_input_tokens") or 0)
+        new_input += int(entry.get("total_cache_creation_tokens") or 0)
+        output += int(entry.get("total_output_tokens") or 0)
+    return token_totals(max(peaks) if peaks else None, new_input, output)
 
 
 def _plural(count: int, word: str) -> str:
@@ -582,10 +576,10 @@ def index_summary_meta(summary: Any) -> list[str]:
     ]
     parts.extend(
         token_totals(
-            summary.total_input_tokens,
+            None,
+            int(summary.total_input_tokens or 0)
+            + int(summary.total_cache_creation_tokens or 0),
             summary.total_output_tokens,
-            summary.total_cache_creation_tokens,
-            summary.total_cache_read_tokens,
         )
     )
     return parts
@@ -606,10 +600,10 @@ def project_meta(project: Any) -> list[str]:
     ]
     parts.extend(
         token_totals(
-            project.total_input_tokens,
+            None,
+            int(project.total_input_tokens or 0)
+            + int(project.total_cache_creation_tokens or 0),
             project.total_output_tokens,
-            project.total_cache_creation_tokens,
-            project.total_cache_read_tokens,
         )
     )
     return parts
@@ -646,9 +640,7 @@ def index_sessions(project: Any) -> list[dict[str, Any]]:
         count = entry.get("message_count")
         if count:
             meta.append(_plural(int(count), "msg"))
-        tokens = compact_token_usage(entry.get("token_summary"))
-        if tokens:
-            meta.append(tokens)
+        meta.extend(_token_figures([entry]))
         rows.append(
             {
                 "href": entry.get("file")

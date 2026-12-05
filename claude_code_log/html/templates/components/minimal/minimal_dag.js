@@ -1459,6 +1459,23 @@
                 });
             });
         }
+        // A pair with one half hidden by the filter or a search: the shown
+        // half is a row of its own (layout.css) — a first half's gutter no
+        // longer hangs into the next row, a last half gets its own gutter
+        // and dot, and a Thinking + Assistant pair's token figures stay on
+        // whichever half shows. Set here rather than read by a sibling
+        // `:has()`, which restyled the previous node's subtree on every
+        // filter and search change.
+        model.seqs.forEach(function (seq) {
+            for (let i = 1; i < seq.length; i++) {
+                const first = seq[i - 1];
+                const last = seq[i];
+                if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                want(first.hidden ? last.el : first.el, 'dag-alone');
+            }
+        });
 
         // The one layout read before the writes (setView's width).
         const view = tracks.length ? document.documentElement.clientWidth : 0;

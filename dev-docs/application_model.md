@@ -807,6 +807,19 @@ Current migrations:
   every run. The CLI checks it once up front (`convert` unless
   `--no-cache` or a single file, `serve` unless `--no-convert`,
   `watch`) and exits 1 with one line naming both versions.
+- `019_session_peak_context.sql` — adds `peak_context_tokens` to
+  sessions: the largest context one main-thread turn sent (input +
+  cache creation + cache read), which the summed totals can't give
+  back because every turn's cache read counts the same context again.
+  The minimal theme shows it as `peak` in the transcript header and on
+  the index's session rows. NULL means unknown (a Codex session, which
+  reports only cumulative totals, or a session with no usage) and isn't
+  shown. The migration fills the column for every cached session from
+  its `messages` rows, by `compute_session_data`'s rule (the largest
+  sum over non-sidechain assistant rows), so archived projects get a
+  peak too. It deliberately doesn't mark projects for a full refresh,
+  as 016 does: an archived project is never refreshed again, so the
+  mark (its message total at 0) would never be lifted.
 
 Recreating-tables migrations toggle `PRAGMA foreign_keys = OFF/ON`
 around the rebuild to avoid losing rows to cascade-deletes during the

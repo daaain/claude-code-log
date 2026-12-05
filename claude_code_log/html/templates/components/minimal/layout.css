@@ -405,6 +405,14 @@
     color: var(--muted);
 }
 
+/* A pair's token figures, repeated in its last half's gutter for the wide
+   layout (below). Hidden elsewhere — on a phone, on a pair split apart
+   (dag-split), on a first half shown alone — where the first half's own
+   copy shows; a last half shown alone shows it at every width (below). */
+.theme-minimal #transcript .mn-tok-pair {
+    display: none;
+}
+
 .theme-minimal #transcript .message > .debug-info {
     grid-column: 3;
     grid-row: 2;
@@ -442,6 +450,27 @@
     display: none;
 }
 
+/* A pair with one half hidden by the filter or a search: the engine marks
+   the shown half `dag-alone` (minimal_dag.js). Shown alone, the last half
+   is a row of its own (time, role, dot), as a split pair's is (dag.css),
+   with a Thinking + Assistant pair's token figures, which are otherwise
+   on the hidden first. */
+.theme-minimal #transcript .message.pair_last.dag-alone {
+    padding-top: 3px;
+}
+
+.theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+    display: flex;
+}
+
+.theme-minimal #transcript .message.pair_last.dag-alone::before {
+    display: block;
+}
+
+.theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+    display: inline;
+}
+
 /* The call half's gutter (time over role) is two lines; the call itself is
    usually one. Left to size the row, the gutter held the output box ~15px
    below its call. Instead it adds no height and hangs into the next half's
@@ -463,6 +492,60 @@
        without moving it. */
     .theme-minimal #transcript .message.pair_first::before {
         margin-bottom: calc(-0.7em - 3.5px);
+    }
+
+    /* A Thinking + Assistant pair's token figures make that hanging gutter
+       four lines, and a short pair is shorter than that: the figures ran
+       into the next row's time. They move to the last half's gutter
+       instead, one line down — under the time and role hanging into it —
+       and that row grows to fit them if it must (as the lane tag does in
+       dag.css). Not while the reply is hidden: a first half shown alone
+       (dag-alone) keeps its own figures, in a gutter of its own height. */
+    .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
+        display: none;
+    }
+
+    /* …which assumes the first half is at least a line tall. A redacted
+       thought has no text and is not, so its pair's figures landed on its
+       own role; with figures to place, the hanging gutter keeps one line. */
+    .theme-minimal
+        #transcript
+        .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
+        > .header
+        > .header-info {
+        height: 1.85em;
+    }
+
+    /* A first half shown alone has no half below to hang into: its gutter
+       takes its own height rather than run into the next row. */
+    .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
+        height: auto;
+    }
+
+    .theme-minimal #transcript .message.pair_first.dag-alone::before {
+        margin-bottom: 0;
+    }
+
+    .theme-minimal
+        #transcript
+        .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+        > .header
+        > .header-info {
+        display: flex;
+        padding-top: 1.85em;
+    }
+
+    .theme-minimal
+        #transcript
+        .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
+        > .header
+        > .header-info
+        > :not(.mn-tok-pair) {
+        display: none;
+    }
+
+    .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
+        display: inline;
     }
 }
 
@@ -519,7 +602,7 @@
     pointer-events: none;
 }
 
-.theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split)::after,
+.theme-minimal #transcript .message:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)::after,
 .theme-minimal #transcript .message.dag-cfirst::after,
 .theme-minimal
     #transcript
@@ -1117,6 +1200,12 @@
         align-items: baseline;
         gap: 8px;
         padding-left: 4px;
+    }
+
+    /* On one line the two token figures need their separator back:
+       `98k+20k · 364`, not two loose numbers. */
+    .theme-minimal #transcript .mn-tok-out::before {
+        content: "· ";
     }
 
     .theme-minimal #transcript .mn-role {

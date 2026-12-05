@@ -318,11 +318,49 @@ class TestHelpers:
         assert minimal_theme.project_meta(_project()) == [
             "3 files",
             "1,234 msgs",
-            "1.5M in",
+            # New input (uncached + cache creation), not the cumulative
+            # 1.5M of cache reads, which only says how long the work ran.
+            "1.5k new",
             "2.5k out",
         ]
         one = _project(sessions=[{"id": "a"}])
         assert minimal_theme.project_meta(one)[0] == "1 session"
+
+    def test_index_session_rows_show_peak_new_and_out(self) -> None:
+        project = _project(
+            sessions=[
+                {
+                    "id": "aaaaaaaa-1",
+                    "first_timestamp": "2025-01-01T09:00:00Z",
+                    "message_count": 120,
+                    "first_user_message": "hi",
+                    "total_input_tokens": 3_000,
+                    "total_cache_creation_tokens": 167_000,
+                    "total_output_tokens": 22_500,
+                    "peak_context_tokens": 183_400,
+                },
+                {
+                    # A row from before migration 019, or a Codex session:
+                    # no known peak, the rest as usual.
+                    "id": "bbbbbbbb-2",
+                    "first_timestamp": "2025-01-02T09:00:00Z",
+                    "message_count": 7,
+                    "first_user_message": "later",
+                    "total_input_tokens": 25_000,
+                    "total_output_tokens": 878,
+                    "peak_context_tokens": None,
+                },
+            ]
+        )
+        rows = {r["short_id"]: r["meta"] for r in minimal_theme.index_sessions(project)}
+        assert rows["aaaaaaaa"] == [
+            "aaaaaaaa",
+            "120 msgs",
+            "183k peak",
+            "170k new",
+            "22.5k out",
+        ]
+        assert rows["bbbbbbbb"] == ["bbbbbbbb", "7 msgs", "25k new", "878 out"]
 
     def test_index_sessions_newest_first_with_links(self) -> None:
         project = _project(
@@ -355,3 +393,32 @@ class TestHelpers:
         assert newest["meta"] == ["bbbbbbbb", "4 msgs"]
         assert oldest["meta"] == ["aaaaaaaa", "1 msg"]
         assert oldest["timestamp_end"] == "2025-01-01T09:30:00Z"
+
+
+@pytest.mark.parametrize("route", ["cached", "uncached", "window", "archived"])
+def test_every_index_builder_gives_session_rows_their_token_figures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Four builders write the index's session rows: from the cache, from
+    the loaded entries when the cache is off, for a date window, and for an
+    archived project (sources gone). Each passes the session's token
+    figures, so each row ends in ``peak · new · out``."""
+    projects = _archive(tmp_path)
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(tmp_path / "cache.db"))
+    kwargs: dict[str, Any] = {"theme": "minimal", "jobs": 1}
+    if route == "uncached":
+        kwargs["use_cache"] = False
+    if route == "window":
+        kwargs["from_date"] = "2000-01-01"
+    if route == "archived":
+        process_projects_hierarchy(projects, **kwargs)
+        for source in projects.glob("*/*.jsonl"):
+            source.unlink()
+    process_projects_hierarchy(projects, **kwargs)
+    index = (projects / "index.html").read_text(encoding="utf-8")
+    rows = re.findall(r"class='session-link-meta'>(.*?)</span>", index)
+    assert rows, "no session rows"
+    for row in rows:
+        assert re.search(r"[\d.]+k? peak", row), row
+        assert re.search(r"[\d.]+k? new", row), row
+        assert re.search(r"[\d.]+k? out", row), row

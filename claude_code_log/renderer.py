@@ -95,6 +95,7 @@ from .utils import (
     should_skip_message,
     should_use_as_session_starter,
     create_session_preview,
+    turn_context_tokens,
 )
 from .renderer_timings import (
     log_timing,
@@ -258,6 +259,11 @@ class TemplateMessage:
         self.pair_middle: Optional[int] = None  # Index of middle message (triples only)
         self.pair_last: Optional[int] = None  # Index of last message in pair
         self.pair_duration: Optional[str] = None  # Duration string for pair_last
+        # The first half's token usage, on the last half (assigned by
+        # _mark_pair()): a Thinking + Assistant pair's figures belong to the
+        # pair, and the minimal theme's wide layout shows them in the last
+        # half's gutter, where the row can grow to fit them.
+        self.pair_token_usage: Optional[str] = None
 
         # Rendering metadata
         self.ancestry = ancestry or []
@@ -1524,6 +1530,12 @@ def prepare_session_navigation(
                 if session_info["first_user_message"] != ""
                 else "[No user message found in session.]",
                 "token_summary": token_summary,
+                # The figures behind ``token_summary``, for the minimal
+                # theme's meta lines (peak · new · out).
+                "total_input_tokens": total_input,
+                "total_output_tokens": total_output,
+                "total_cache_creation_tokens": total_cache_creation,
+                "peak_context_tokens": session_info.get("peak_context_tokens"),
                 "parent_session_id": parent_sid,
                 "parent_message_index": parent_message_index,
                 "depth": hier.get("depth", 0),
@@ -1899,6 +1911,7 @@ def _mark_pair(first: TemplateMessage, last: TemplateMessage) -> None:
     if first_index is not None and last_index is not None:
         first.pair_last = last_index
         last.pair_first = first_index
+        last.pair_token_usage = first.token_usage
 
 
 def _mark_triple(
@@ -4326,6 +4339,7 @@ def _collect_session_info(
                 "total_output_tokens": 0,
                 "total_cache_creation_tokens": 0,
                 "total_cache_read_tokens": 0,
+                "peak_context_tokens": None,
             }
             session_order.append(session_id)
 
@@ -4372,6 +4386,10 @@ def _collect_session_info(
                     sessions[session_id]["total_cache_read_tokens"] += (
                         usage.cache_read_input_tokens
                     )
+                if not assistant_entry.isSidechain:
+                    context = turn_context_tokens(usage)
+                    if context > (sessions[session_id]["peak_context_tokens"] or 0):
+                        sessions[session_id]["peak_context_tokens"] = context
 
     return sessions, session_order, show_tokens_for_message
 

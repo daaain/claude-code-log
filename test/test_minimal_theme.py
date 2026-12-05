@@ -315,41 +315,30 @@ class TestCompactNumbers:
     def test_compact_count_threshold(self, value: int, text: str) -> None:
         assert minimal_theme.compact_count(value, decimal_threshold=10) == text
 
-    def test_token_usage_distinguishes_cache_read_from_new_input(self) -> None:
-        issue_example = (
-            "Input: 2 | Output: 364 | Cache Creation: 20012 | Cache Read: 97521"
-        )
-        assert minimal_theme.compact_token_usage(issue_example) == "98k+20k · 364"
-        assert (
-            minimal_theme.compact_token_usage(
-                "Input: 3 | Output: 1400 | Cache Creation: 1000"
-            )
-            == "+1k · 1.4k"
-        )
-        assert (
-            minimal_theme.compact_token_usage("Input: 25 | Output: 120") == "25 · 120"
-        )
-        assert minimal_theme.compact_token_usage(None) == ""
-        assert minimal_theme.compact_token_usage("no numbers") == ""
-
     @pytest.mark.parametrize("cache_read", [97940, 97951])
     def test_token_usage_rounds_near_compact_boundary(self, cache_read: int) -> None:
         token_usage = (
             f"Input: 2 | Output: 364 | Cache Creation: 20012 | Cache Read: {cache_read}"
         )
-        assert minimal_theme.compact_token_usage(token_usage) == "98k+20k · 364"
+        assert minimal_theme.compact_token_usage_parts(token_usage) == (
+            "98k+20k",
+            "364",
+        )
 
     def test_token_usage_uses_one_precision_rule_for_uncached_and_output(self) -> None:
-        assert (
-            minimal_theme.compact_token_usage("Input: 61234 | Output: 1400")
-            == "61k · 1.4k"
-        )
-        assert (
-            minimal_theme.compact_token_usage(
-                "Input: 2 | Output: 12345 | Cache Creation: 20012 | Cache Read: 97521"
-            )
-            == "98k+20k · 12k"
-        )
+        assert minimal_theme.compact_token_usage_parts(
+            "Input: 61234 | Output: 1400"
+        ) == ("61k", "1.4k")
+        assert minimal_theme.compact_token_usage_parts(
+            "Input: 2 | Output: 12345 | Cache Creation: 20012 | Cache Read: 97521"
+        ) == ("98k+20k", "12k")
+
+    def test_token_usage_marks_a_turn_that_only_read_the_cache(self) -> None:
+        # A fully cached turn (a Codex step can report no uncached input)
+        # must not look like an uncached one.
+        assert minimal_theme.compact_token_usage_parts(
+            "Output: 50 | Cache Read: 97521"
+        ) == ("98k+0", "50")
 
     def test_token_usage_parts_split_context_and_output_lines(self) -> None:
         issue_example = (
@@ -397,51 +386,77 @@ class TestPageMeta:
                 "id": "3f9a21c4-aaaa",
                 "timestamp_range": "2026-10-03 14:02:00 - 2026-10-03 14:31:00",
                 "message_count": 46,
-                "token_summary": "Token usage – Input: 2,000 | Output: 9,400 | Cache Read: 180,000",
+                "total_input_tokens": 2_000,
+                "total_cache_creation_tokens": 40_000,
+                "total_output_tokens": 9_400,
+                "peak_context_tokens": 61_200,
             }
         ]
         assert minimal_theme.page_meta(sessions, None) == [
             "3f9a21c4",
             "2026-10-03 14:02:00 - 2026-10-03 14:31:00",
             "46 msgs",
-            "182k in",
+            "61.2k peak",
+            "42k new",
             "9.4k out",
         ]
 
-    def test_several_sessions_sum_and_skip_branch_rows(self) -> None:
+    def test_several_sessions_take_the_largest_peak_and_sum_the_rest(
+        self,
+    ) -> None:
         sessions = [
             {
                 "id": "a",
                 "message_count": 3,
-                "token_summary": "Token usage – Input: 10 | Output: 5",
+                "total_input_tokens": 10,
+                "total_output_tokens": 5,
+                "peak_context_tokens": 900,
             },
             {
                 "id": "b",
                 "message_count": 4,
-                "token_summary": "Token usage – Input: 20 | Output: 5",
+                "total_input_tokens": 20,
+                "total_output_tokens": 5,
+                "peak_context_tokens": 400,
             },
-            {"id": "b@x", "is_branch": True, "message_count": 99},
-            {"id": "f", "is_fork_point": True},
+            # Branch and fork rows are not sessions: their figures (here
+            # deliberately large) must not count.
+            {
+                "id": "b@x",
+                "is_branch": True,
+                "message_count": 99,
+                "peak_context_tokens": 99_999,
+            },
+            {"id": "f", "is_fork_point": True, "total_output_tokens": 99_999},
         ]
         assert minimal_theme.page_meta(sessions, None) == [
             "2 sessions",
             "7 msgs",
-            "30 in",
+            "900 peak",
+            "30 new",
             "10 out",
         ]
 
     def test_page_stats_win_on_paginated_pages(self) -> None:
-        sessions = [{"id": "a", "message_count": 3}, {"id": "b", "message_count": 4}]
+        sessions = [
+            {"id": "a", "message_count": 3, "total_output_tokens": 50},
+            {"id": "b", "message_count": 4},
+        ]
         stats = {
             "message_count": 120,
             "date_range": "2026-10-01 - 2026-10-03",
-            "token_summary": "Input: 1,000 | Output: 2,000",
+            "token_summary": "Input: 1,000 | Output: 2,000 | Cache Creation: 500",
+            "total_input_tokens": 1_000,
+            "total_cache_creation_tokens": 500,
+            "total_output_tokens": 2_000,
+            "peak_context_tokens": 7_000,
         }
         assert minimal_theme.page_meta(sessions, stats) == [
             "2 sessions",
             "2026-10-01 - 2026-10-03",
             "120 msgs",
-            "1k in",
+            "7k peak",
+            "1.5k new",
             "2k out",
         ]
 
