@@ -282,7 +282,10 @@ built in [minimal-theme.md](minimal-theme.md).
 its role label as a lowercase `error` pill (`--err` on `--errbg`); a paired
 failed result keeps that pill in its gutter although paired halves
 otherwise drop the gutter — one gutter line down (`padding-top: 1.85em`,
-wide layout), below the call's role, which hangs into that row (P7c).
+wide layout), below the call's role, which hangs into that row (P7c). A
+failed result that is a row of its own — its call split off by other rows
+(`dag-split`) or hidden by the filter or a search (`dag-alone`) — shows
+its time over the pill instead, like any other row.
 
 **Workflow groups.** The phases group and each phase's / agent's
 `.children` hang under the content column like a sub-agent group (one 2px

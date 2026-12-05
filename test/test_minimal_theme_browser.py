@@ -653,50 +653,99 @@ class TestRowLayout:
         assert shown["role"]
         assert shown["tokBottom"] <= shown["nextTop"]
 
+    # Where the pair sits: the main line; inside a sub-agent lane
+    # interleaved with it (``dag-in``, whose lane tag rules in dag.css the
+    # mark exempts); inside a sub-agent's column (``dag-col``); and an error
+    # result, whose gutter is a pill.
+    @pytest.mark.parametrize(
+        "where",
+        [
+            ("main", "representative_messages.jsonl", "main", ".tool_use", ""),
+            ("lane", "nested_agents", "interleaved", ".tool_use.dag-in", ""),
+            ("column", "nested_agents", "columns", ".tool_use.dag-col", ""),
+            ("error", "edge_cases.jsonl", "main", ".tool_use", ".error"),
+        ],
+        ids=lambda w: w[0],
+    )
     @pytest.mark.parametrize("width", [1200, 400])
     @pytest.mark.parametrize("gone", ["first", "last"])
     def test_a_tool_pair_half_shown_alone_is_a_row_of_its_own(
-        self, page: Page, tmp_path: Path, gone: str, width: int
+        self,
+        page: Page,
+        tmp_path: Path,
+        gone: str,
+        width: int,
+        where: tuple[str, str, str, str, str],
     ) -> None:
         """Any pair, not only one with token figures: a search that hides one
-        half of a tool call + result leaves the other a row of its own. The
-        call's gutter (time over role) used to hang into the hidden result's
-        and so over the next row; a result shown alone had no time, role or
-        dot at all."""
+        half of a tool call + result leaves the other a row of its own, with
+        its time, role and dot, clear of the next row. The call's gutter used
+        to hang into the hidden result's and so over the next row; a result
+        shown alone had no time, role or dot at all (an error one, its pill
+        only)."""
+        _, name, branches, first_sel, last_sel = where
+        source = TEST_DATA / name
+        if source.is_dir():
+            from claude_code_log.converter import load_directory_transcripts
+            from claude_code_log.html.renderer import HtmlRenderer
+
+            entries, tree = load_directory_transcripts(source, silent=True)
+            renderer = HtmlRenderer()
+            renderer.theme = "minimal"
+            out = tmp_path / "lanes.html"
+            out.write_text(
+                renderer.generate(entries, "L", output_dir=tmp_path, session_tree=tree),
+                encoding="utf-8",
+            )
+        else:
+            out = _render(tmp_path, source)
         page.set_viewport_size({"width": width, "height": 800})
-        page.goto(_render(tmp_path, REPRESENTATIVE).as_uri())
+        page.goto(out.as_uri())
+        page.evaluate(
+            "(b) => localStorage.setItem('claude-code-log:branches', b)", branches
+        )
+        page.reload()
         page.wait_for_function("window.claudeLogDag && window.claudeLogDag.timing()")
         pair = page.evaluate(
-            """(gone) => {
-                const first = [...document.querySelectorAll(
-                    '#transcript .message.tool_use.pair_first')].find(f => {
+            """([gone, firstSel, lastSel]) => {
+                const shown = el => el.getClientRects().length > 0;
+                const partner = f => {
                     const next = f.parentElement.nextElementSibling;
-                    return next && next.querySelector(':scope > .message.pair_last');
-                });
-                const last = first.parentElement.nextElementSibling
-                    .querySelector(':scope > .message.pair_last');
+                    return next && next.querySelector(':scope > .message.pair_last' + lastSel);
+                };
+                const first = [...document.querySelectorAll(
+                    '#transcript .message.pair_first' + firstSel)]
+                    .find(f => shown(f) && partner(f) && shown(partner(f)));
+                const last = partner(first);
                 (gone === 'first' ? first : last).classList.add('search-hidden');
                 return [first.id, last.id];
             }""",
-            gone,
+            [gone, first_sel, last_sel],
         )
         kept = pair[1] if gone == "first" else pair[0]
         expect(page.locator(f"#{kept}")).to_have_class(re.compile(r"\bdag-alone\b"))
         shown = page.evaluate(
             """(id) => {
                 const card = document.getElementById(id);
-                const cards = [...document.querySelectorAll('#transcript .message')]
-                    .filter(m => m.getClientRects().length);
-                const next = cards[cards.indexOf(card) + 1];
                 const kids = el => [...el.querySelectorAll(':scope > .header > .header-info > *')]
                     .filter(c => c.getClientRects().length && c.textContent.trim());
                 const own = kids(card);
+                const box = card.getBoundingClientRect();
+                // The next row in the same column (columns sit side by side).
+                const below = [...document.querySelectorAll('#transcript .message')]
+                    .filter(m => m !== card && m.getClientRects().length)
+                    .filter(m => {
+                        const r = m.getBoundingClientRect();
+                        return r.top >= box.top + 1 && r.left < box.right && r.right > box.left;
+                    })
+                    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                const tops = below.length ? kids(below[0]).map(c => c.getBoundingClientRect().top) : [];
                 return {
                     role: own.some(c => c.matches('.mn-role')),
                     time: own.some(c => c.matches('.timestamp-row')),
                     dot: getComputedStyle(card, '::before').display !== 'none',
                     bottom: Math.max(...own.map(c => c.getBoundingClientRect().bottom)),
-                    nextTop: next ? Math.min(...kids(next).map(c => c.getBoundingClientRect().top)) : Infinity,
+                    nextTop: tops.length ? Math.min(...tops) : Infinity,
                 };
             }""",
             kept,
