@@ -393,3 +393,32 @@ class TestHelpers:
         assert newest["meta"] == ["bbbbbbbb", "4 msgs"]
         assert oldest["meta"] == ["aaaaaaaa", "1 msg"]
         assert oldest["timestamp_end"] == "2025-01-01T09:30:00Z"
+
+
+@pytest.mark.parametrize("route", ["cached", "uncached", "window", "archived"])
+def test_every_index_builder_gives_session_rows_their_token_figures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Four builders write the index's session rows: from the cache, from
+    the loaded entries when the cache is off, for a date window, and for an
+    archived project (sources gone). Each passes the session's token
+    figures, so each row ends in ``peak · new · out``."""
+    projects = _archive(tmp_path)
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(tmp_path / "cache.db"))
+    kwargs: dict[str, Any] = {"theme": "minimal", "jobs": 1}
+    if route == "uncached":
+        kwargs["use_cache"] = False
+    if route == "window":
+        kwargs["from_date"] = "2000-01-01"
+    if route == "archived":
+        process_projects_hierarchy(projects, **kwargs)
+        for source in projects.glob("*/*.jsonl"):
+            source.unlink()
+    process_projects_hierarchy(projects, **kwargs)
+    index = (projects / "index.html").read_text(encoding="utf-8")
+    rows = re.findall(r"class='session-link-meta'>(.*?)</span>", index)
+    assert rows, "no session rows"
+    for row in rows:
+        assert re.search(r"[\d.]+k? peak", row), row
+        assert re.search(r"[\d.]+k? new", row), row
+        assert re.search(r"[\d.]+k? out", row), row

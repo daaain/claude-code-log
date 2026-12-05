@@ -32335,8 +32335,9 @@
   }
   
   /* A pair's token figures, repeated in its last half's gutter for the wide
-     layout (below). Hidden everywhere else — on a phone, and on a card whose
-     pairing was undone — where the first half's own copy shows. */
+     layout (below). Hidden everywhere else — on a phone, on a pair split
+     apart (dag-split), and while the first half shows alone — where the
+     first half's own copy shows. */
   .theme-minimal #transcript .mn-tok-pair {
       display: none;
   }
@@ -32406,21 +32407,49 @@
          into the next row's time. They move to the last half's gutter
          instead, one line down — under the time and role hanging into it —
          and that row grows to fit them if it must (as the lane tag does in
-         dag.css). */
-      .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+         dag.css). Only while that half is shown: a filter or a search that
+         hides the reply leaves the thought with its own figures. */
+      .theme-minimal
+          #transcript
+          .message-node:has(
+              + .message-node
+                  > .message.pair_last:not(.dag-split, .filtered-hidden, .search-hidden)
+                  > .header
+                  > .header-info
+                  > .mn-tok-pair
+          )
+          > .message.pair_first:not(.dag-split)
+          > .header
+          > .header-info
+          > .mn-tok {
           display: none;
       }
   
       /* …which assumes the first half is at least a line tall. A redacted
          thought has no text and is not, so its pair's figures landed on its
          own role; with figures to place, the hanging gutter keeps one line. */
-      .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+      .theme-minimal
+          #transcript
+          .message.pair_first:not(.dag-split):has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
           height: 1.85em;
+      }
+  
+      /* Shown alone, the first half's gutter has no half below to hang into:
+         it takes its own height, figures included. */
+      .theme-minimal
+          #transcript
+          .message-node:has(+ .message-node > .message.pair_last:is(.filtered-hidden, .search-hidden))
+          > .message.pair_first:has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
+          height: auto;
       }
   
       .theme-minimal
           #transcript
-          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info {
           display: flex;
@@ -32429,14 +32458,14 @@
   
       .theme-minimal
           #transcript
-          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info
           > :not(.mn-tok-pair) {
           display: none;
       }
   
-      .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+      .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
           display: inline;
       }
   }
@@ -48599,8 +48628,9 @@
   }
   
   /* A pair's token figures, repeated in its last half's gutter for the wide
-     layout (below). Hidden everywhere else — on a phone, and on a card whose
-     pairing was undone — where the first half's own copy shows. */
+     layout (below). Hidden everywhere else — on a phone, on a pair split
+     apart (dag-split), and while the first half shows alone — where the
+     first half's own copy shows. */
   .theme-minimal #transcript .mn-tok-pair {
       display: none;
   }
@@ -48670,21 +48700,49 @@
          into the next row's time. They move to the last half's gutter
          instead, one line down — under the time and role hanging into it —
          and that row grows to fit them if it must (as the lane tag does in
-         dag.css). */
-      .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+         dag.css). Only while that half is shown: a filter or a search that
+         hides the reply leaves the thought with its own figures. */
+      .theme-minimal
+          #transcript
+          .message-node:has(
+              + .message-node
+                  > .message.pair_last:not(.dag-split, .filtered-hidden, .search-hidden)
+                  > .header
+                  > .header-info
+                  > .mn-tok-pair
+          )
+          > .message.pair_first:not(.dag-split)
+          > .header
+          > .header-info
+          > .mn-tok {
           display: none;
       }
   
       /* …which assumes the first half is at least a line tall. A redacted
          thought has no text and is not, so its pair's figures landed on its
          own role; with figures to place, the hanging gutter keeps one line. */
-      .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+      .theme-minimal
+          #transcript
+          .message.pair_first:not(.dag-split):has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
           height: 1.85em;
+      }
+  
+      /* Shown alone, the first half's gutter has no half below to hang into:
+         it takes its own height, figures included. */
+      .theme-minimal
+          #transcript
+          .message-node:has(+ .message-node > .message.pair_last:is(.filtered-hidden, .search-hidden))
+          > .message.pair_first:has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
+          height: auto;
       }
   
       .theme-minimal
           #transcript
-          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info {
           display: flex;
@@ -48693,14 +48751,14 @@
   
       .theme-minimal
           #transcript
-          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info
           > :not(.mn-tok-pair) {
           display: none;
       }
   
-      .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+      .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
           display: inline;
       }
   }
@@ -77766,8 +77824,9 @@
   }
   
   /* A pair's token figures, repeated in its last half's gutter for the wide
-     layout (below). Hidden everywhere else — on a phone, and on a card whose
-     pairing was undone — where the first half's own copy shows. */
+     layout (below). Hidden everywhere else — on a phone, on a pair split
+     apart (dag-split), and while the first half shows alone — where the
+     first half's own copy shows. */
   .theme-minimal #transcript .mn-tok-pair {
       display: none;
   }
@@ -77837,21 +77896,49 @@
          into the next row's time. They move to the last half's gutter
          instead, one line down — under the time and role hanging into it —
          and that row grows to fit them if it must (as the lane tag does in
-         dag.css). */
-      .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+         dag.css). Only while that half is shown: a filter or a search that
+         hides the reply leaves the thought with its own figures. */
+      .theme-minimal
+          #transcript
+          .message-node:has(
+              + .message-node
+                  > .message.pair_last:not(.dag-split, .filtered-hidden, .search-hidden)
+                  > .header
+                  > .header-info
+                  > .mn-tok-pair
+          )
+          > .message.pair_first:not(.dag-split)
+          > .header
+          > .header-info
+          > .mn-tok {
           display: none;
       }
   
       /* …which assumes the first half is at least a line tall. A redacted
          thought has no text and is not, so its pair's figures landed on its
          own role; with figures to place, the hanging gutter keeps one line. */
-      .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+      .theme-minimal
+          #transcript
+          .message.pair_first:not(.dag-split):has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
           height: 1.85em;
+      }
+  
+      /* Shown alone, the first half's gutter has no half below to hang into:
+         it takes its own height, figures included. */
+      .theme-minimal
+          #transcript
+          .message-node:has(+ .message-node > .message.pair_last:is(.filtered-hidden, .search-hidden))
+          > .message.pair_first:has(> .header > .header-info > .mn-tok)
+          > .header
+          > .header-info {
+          height: auto;
       }
   
       .theme-minimal
           #transcript
-          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info {
           display: flex;
@@ -77860,14 +77947,14 @@
   
       .theme-minimal
           #transcript
-          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info
           > :not(.mn-tok-pair) {
           display: none;
       }
   
-      .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+      .theme-minimal #transcript .message.pair_last:not(.dag-split) > .header > .header-info > .mn-tok-pair {
           display: inline;
       }
   }

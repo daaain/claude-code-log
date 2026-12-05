@@ -591,6 +591,43 @@ class TestRowLayout:
         assert phone["toks"] == [["98k+20k", False], ["364", False]]
         assert phone["dot"] == '"· "'
 
+    @pytest.mark.parametrize("hide", ["filter", "search"])
+    def test_a_thought_shown_without_its_reply_keeps_its_tokens(
+        self, page: Page, tmp_path: Path, hide: str
+    ) -> None:
+        """The pair's figures move to the reply's gutter only while the reply
+        is shown. With the Assistant filter off, or a search matching only
+        the thought, the Thinking card shows its own figures, in a gutter
+        that takes its own height rather than hanging over the next row."""
+        source = tmp_path / "short_thinking.jsonl"
+        source.write_text(_short_thinking_pair_jsonl("short"), encoding="utf-8")
+        page.goto(_render(tmp_path, source).as_uri())
+        if hide == "filter":
+            page.click("#filterMessages")
+            page.click('.filter-toggle[data-type="assistant"]')
+        else:  # what a search that misses the reply leaves on it
+            page.evaluate(
+                "document.querySelector('#transcript .message.assistant.pair_last')"
+                ".classList.add('search-hidden')"
+            )
+        expect(page.locator("#transcript .message.assistant.pair_last")).to_be_hidden()
+        measure = """() => {
+            const cards = [...document.querySelectorAll('#transcript .message')]
+                .filter(m => m.getClientRects().length);
+            const i = cards.findIndex(m => m.matches('.thinking.pair_first'));
+            const shown = el => [...el.querySelectorAll('.header-info > *')]
+                .filter(c => c.getClientRects().length && c.textContent.trim());
+            const toks = shown(cards[i]).filter(c => c.matches('.mn-tok'));
+            return {
+                toks: toks.map(t => t.textContent),
+                tokBottom: Math.max(...toks.map(t => t.getBoundingClientRect().bottom)),
+                nextTop: Math.min(...shown(cards[i + 1]).map(c => c.getBoundingClientRect().top)),
+            };
+        }"""
+        shown = page.evaluate(measure)
+        assert shown["toks"] == ["98k+20k", "364"]
+        assert shown["tokBottom"] <= shown["nextTop"]
+
     @pytest.mark.parametrize("source", [REPRESENTATIVE, EDGE_CASES, SIDECHAIN])
     def test_no_horizontal_scroll_at_phone_width(
         self, page: Page, tmp_path: Path, source: Path

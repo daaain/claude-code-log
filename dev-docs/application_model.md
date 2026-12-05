@@ -813,10 +813,13 @@ Current migrations:
   back because every turn's cache read counts the same context again.
   The minimal theme shows it as `peak` in the transcript header and on
   the index's session rows. NULL means unknown (a Codex session, which
-  reports only cumulative totals, or an archived session) and isn't
-  shown. Like 016 it zeroes every project's `total_message_count`, so
-  the first run after upgrading refreshes each project in full from
-  the cached entries and fills the column without re-parsing a file.
+  reports only cumulative totals, or a session with no usage) and isn't
+  shown. The migration fills the column for every cached session from
+  its `messages` rows, by `compute_session_data`'s rule (the largest
+  sum over non-sidechain assistant rows), so archived projects get a
+  peak too. It deliberately doesn't mark projects for a full refresh,
+  as 016 does: an archived project is never refreshed again, so the
+  mark (its message total at 0) would never be lifted.
 
 Recreating-tables migrations toggle `PRAGMA foreign_keys = OFF/ON`
 around the rebuild to avoid losing rows to cascade-deletes during the
