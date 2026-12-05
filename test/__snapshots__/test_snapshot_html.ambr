@@ -26699,7 +26699,9 @@
                   if (!index.ready) {
                       statusEl.textContent =
                           'Search index unavailable: ' + (index.reason || 'not built') +
-                          '. Restart the server without --no-convert to build the index.';
+                          (index.available === false
+                              ? '.'
+                              : '. Restart the server without --no-convert to build the index.');
                   } else {
                       // `--index-fields` can leave a group out of the index
                       // entirely, and no amount of checking its box will make

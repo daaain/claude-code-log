@@ -8,6 +8,7 @@ path traversal, conditional GET, and not dying on a client disconnect.
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import socket
 import time
@@ -19,6 +20,7 @@ from typing import Any, Optional
 import pytest
 
 import claude_code_log.server as server_module
+from claude_code_log.api import SearchApi
 from claude_code_log.server import REVISION_HEADER, ArchiveServer
 
 
@@ -89,8 +91,6 @@ def test_query_string_on_a_static_path_is_ignored(server: ArchiveServer) -> None
 
 
 def test_api_ping(server: ArchiveServer) -> None:
-    import json
-
     status, body, headers = _get(f"{server.url}/api/ping")
     assert status == 200
     payload: dict[str, Any] = json.loads(body)
@@ -103,10 +103,6 @@ def test_api_ping(server: ArchiveServer) -> None:
 def test_archive_queries_explain_how_to_rebuild_a_corrupt_cache(
     archive: Path, endpoint: str
 ) -> None:
-    import json
-
-    from claude_code_log.api import SearchApi
-
     db = archive / "cache.db"
     db.write_bytes(b"not a SQLite database" * 100)
     with ArchiveServer(archive, api_routes=SearchApi(db).routes(), port=0) as srv:
@@ -121,8 +117,6 @@ def test_archive_queries_explain_how_to_rebuild_a_corrupt_cache(
 def test_unknown_api_endpoint_is_404_json_not_a_file_lookup(
     server: ArchiveServer,
 ) -> None:
-    import json
-
     status, body, _ = _get(f"{server.url}/api/nope")
     assert status == 404
     assert "error" in json.loads(body)
@@ -133,8 +127,6 @@ def test_api_prefix_is_reserved_from_the_filesystem(archive: Path) -> None:
     api_dir = archive / "api"
     api_dir.mkdir()
     (api_dir / "ping").write_text("this is a file, not the endpoint")
-    import json
-
     with ArchiveServer(archive, port=0) as srv:
         status, body, _ = _get(f"{srv.url}/api/ping")
         assert status == 200
