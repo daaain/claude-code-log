@@ -142,10 +142,10 @@ class SessionCacheData(BaseModel):
     total_cache_creation_tokens: int = 0
     total_cache_read_tokens: int = 0
     # Migration 019: the largest context one main-thread turn sent (input +
-    # cache creation + cache read). ``None`` is unknown — a row written
-    # before the migration, an archived session whose source is gone, or a
-    # provider (Codex) that reports only cumulative totals — and is not
-    # shown, never read as a zero.
+    # cache creation + cache read); the migration fills it for every
+    # session already cached. ``None`` is unknown — a session with no
+    # usage, or a provider (Codex) that reports only cumulative totals —
+    # and is not shown, never read as a zero.
     peak_context_tokens: Optional[int] = None
     # Teammates feature — set when the session was active in a team.
     # First non-None ``teamName`` of any entry in the session.

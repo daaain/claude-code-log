@@ -1459,6 +1459,22 @@
                 });
             });
         }
+        // A pair that relays its token figures to its last half (a
+        // Thinking + Assistant turn) with one half hidden by the filter or
+        // a search: the shown half keeps the figures (layout.css). Set
+        // here rather than read by a sibling `:has()`, which restyled the
+        // previous node's subtree on every filter and search change.
+        model.seqs.forEach(function (seq) {
+            for (let i = 1; i < seq.length; i++) {
+                const first = seq[i - 1];
+                const last = seq[i];
+                if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                if (!last.el.querySelector(':scope > .header > .header-info > .mn-tok-pair')) continue;
+                want(first.hidden ? last.el : first.el, 'dag-alone');
+            }
+        });
 
         // The one layout read before the writes (setView's width).
         const view = tracks.length ? document.documentElement.clientWidth : 0;

@@ -32335,9 +32335,9 @@
   }
   
   /* A pair's token figures, repeated in its last half's gutter for the wide
-     layout (below). Hidden everywhere else — on a phone, on a pair split
-     apart (dag-split), and while the first half shows alone — where the
-     first half's own copy shows. */
+     layout (below). Hidden elsewhere — on a phone, on a pair split apart
+     (dag-split), on a first half shown alone — where the first half's own
+     copy shows; a last half shown alone shows it at every width (below). */
   .theme-minimal #transcript .mn-tok-pair {
       display: none;
   }
@@ -32379,6 +32379,26 @@
       display: none;
   }
   
+  /* A Thinking + Assistant pair with one half hidden by the filter or a
+     search: the engine marks the shown half `dag-alone` (minimal_dag.js).
+     Shown alone, the last half is a row of its own (time, role, dot), with
+     the pair's token figures, which are otherwise on the hidden first. */
+  .theme-minimal #transcript .message.pair_last.dag-alone {
+      padding-top: 3px;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+      display: flex;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone::before {
+      display: block;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+      display: inline;
+  }
+  
   /* The call half's gutter (time over role) is two lines; the call itself is
      usually one. Left to size the row, the gutter held the output box ~15px
      below its call. Instead it adds no height and hangs into the next half's
@@ -32407,21 +32427,9 @@
          into the next row's time. They move to the last half's gutter
          instead, one line down — under the time and role hanging into it —
          and that row grows to fit them if it must (as the lane tag does in
-         dag.css). Only while that half is shown: a filter or a search that
-         hides the reply leaves the thought with its own figures. */
-      .theme-minimal
-          #transcript
-          .message-node:has(
-              + .message-node
-                  > .message.pair_last:not(.dag-split, .filtered-hidden, .search-hidden)
-                  > .header
-                  > .header-info
-                  > .mn-tok-pair
-          )
-          > .message.pair_first:not(.dag-split)
-          > .header
-          > .header-info
-          > .mn-tok {
+         dag.css). Not while the reply is hidden: a first half shown alone
+         (dag-alone) keeps its own figures, in a gutter of its own height. */
+      .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
           display: none;
       }
   
@@ -32430,26 +32438,23 @@
          own role; with figures to place, the hanging gutter keeps one line. */
       .theme-minimal
           #transcript
-          .message.pair_first:not(.dag-split):has(> .header > .header-info > .mn-tok)
+          .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
           > .header
           > .header-info {
           height: 1.85em;
       }
   
-      /* Shown alone, the first half's gutter has no half below to hang into:
-         it takes its own height, figures included. */
-      .theme-minimal
-          #transcript
-          .message-node:has(+ .message-node > .message.pair_last:is(.filtered-hidden, .search-hidden))
-          > .message.pair_first:has(> .header > .header-info > .mn-tok)
-          > .header
-          > .header-info {
+      .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
           height: auto;
+      }
+  
+      .theme-minimal #transcript .message.pair_first.dag-alone::before {
+          margin-bottom: 0;
       }
   
       .theme-minimal
           #transcript
-          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info {
           display: flex;
@@ -32458,7 +32463,7 @@
   
       .theme-minimal
           #transcript
-          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info
           > :not(.mn-tok-pair) {
@@ -35143,12 +35148,13 @@
      row's own gutter (an error pill) or the next row's. The tag moves to the
      result half's gutter instead, one gutter line down: time and role from
      the call, then the tag (and an error pill) from the result, which grows
-     its row if it must rather than overlap the next. Wide layout only. */
+     its row if it must rather than overlap the next. Wide layout only; a
+     half shown alone (dag-alone, layout.css) keeps its own. */
   @media (min-width: 641px) {
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.pair_first:not(.dag-split)
+          .message.dag-in.pair_first:not(.dag-split, .dag-alone)
           > .header
           > .header-info::after {
           content: none;
@@ -35157,7 +35163,7 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           display: flex;
@@ -35167,14 +35173,14 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
           > .header
           > .header-info
           > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info
           > :not(.mn-role) {
@@ -42308,6 +42314,22 @@
                   });
               });
           }
+          // A pair that relays its token figures to its last half (a
+          // Thinking + Assistant turn) with one half hidden by the filter or
+          // a search: the shown half keeps the figures (layout.css). Set
+          // here rather than read by a sibling `:has()`, which restyled the
+          // previous node's subtree on every filter and search change.
+          model.seqs.forEach(function (seq) {
+              for (let i = 1; i < seq.length; i++) {
+                  const first = seq[i - 1];
+                  const last = seq[i];
+                  if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                  if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                  if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                  if (!last.el.querySelector(':scope > .header > .header-info > .mn-tok-pair')) continue;
+                  want(first.hidden ? last.el : first.el, 'dag-alone');
+              }
+          });
   
           // The one layout read before the writes (setView's width).
           const view = tracks.length ? document.documentElement.clientWidth : 0;
@@ -48628,9 +48650,9 @@
   }
   
   /* A pair's token figures, repeated in its last half's gutter for the wide
-     layout (below). Hidden everywhere else — on a phone, on a pair split
-     apart (dag-split), and while the first half shows alone — where the
-     first half's own copy shows. */
+     layout (below). Hidden elsewhere — on a phone, on a pair split apart
+     (dag-split), on a first half shown alone — where the first half's own
+     copy shows; a last half shown alone shows it at every width (below). */
   .theme-minimal #transcript .mn-tok-pair {
       display: none;
   }
@@ -48672,6 +48694,26 @@
       display: none;
   }
   
+  /* A Thinking + Assistant pair with one half hidden by the filter or a
+     search: the engine marks the shown half `dag-alone` (minimal_dag.js).
+     Shown alone, the last half is a row of its own (time, role, dot), with
+     the pair's token figures, which are otherwise on the hidden first. */
+  .theme-minimal #transcript .message.pair_last.dag-alone {
+      padding-top: 3px;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+      display: flex;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone::before {
+      display: block;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+      display: inline;
+  }
+  
   /* The call half's gutter (time over role) is two lines; the call itself is
      usually one. Left to size the row, the gutter held the output box ~15px
      below its call. Instead it adds no height and hangs into the next half's
@@ -48700,21 +48742,9 @@
          into the next row's time. They move to the last half's gutter
          instead, one line down — under the time and role hanging into it —
          and that row grows to fit them if it must (as the lane tag does in
-         dag.css). Only while that half is shown: a filter or a search that
-         hides the reply leaves the thought with its own figures. */
-      .theme-minimal
-          #transcript
-          .message-node:has(
-              + .message-node
-                  > .message.pair_last:not(.dag-split, .filtered-hidden, .search-hidden)
-                  > .header
-                  > .header-info
-                  > .mn-tok-pair
-          )
-          > .message.pair_first:not(.dag-split)
-          > .header
-          > .header-info
-          > .mn-tok {
+         dag.css). Not while the reply is hidden: a first half shown alone
+         (dag-alone) keeps its own figures, in a gutter of its own height. */
+      .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
           display: none;
       }
   
@@ -48723,26 +48753,23 @@
          own role; with figures to place, the hanging gutter keeps one line. */
       .theme-minimal
           #transcript
-          .message.pair_first:not(.dag-split):has(> .header > .header-info > .mn-tok)
+          .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
           > .header
           > .header-info {
           height: 1.85em;
       }
   
-      /* Shown alone, the first half's gutter has no half below to hang into:
-         it takes its own height, figures included. */
-      .theme-minimal
-          #transcript
-          .message-node:has(+ .message-node > .message.pair_last:is(.filtered-hidden, .search-hidden))
-          > .message.pair_first:has(> .header > .header-info > .mn-tok)
-          > .header
-          > .header-info {
+      .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
           height: auto;
+      }
+  
+      .theme-minimal #transcript .message.pair_first.dag-alone::before {
+          margin-bottom: 0;
       }
   
       .theme-minimal
           #transcript
-          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info {
           display: flex;
@@ -48751,7 +48778,7 @@
   
       .theme-minimal
           #transcript
-          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info
           > :not(.mn-tok-pair) {
@@ -51436,12 +51463,13 @@
      row's own gutter (an error pill) or the next row's. The tag moves to the
      result half's gutter instead, one gutter line down: time and role from
      the call, then the tag (and an error pill) from the result, which grows
-     its row if it must rather than overlap the next. Wide layout only. */
+     its row if it must rather than overlap the next. Wide layout only; a
+     half shown alone (dag-alone, layout.css) keeps its own. */
   @media (min-width: 641px) {
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.pair_first:not(.dag-split)
+          .message.dag-in.pair_first:not(.dag-split, .dag-alone)
           > .header
           > .header-info::after {
           content: none;
@@ -51450,7 +51478,7 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           display: flex;
@@ -51460,14 +51488,14 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
           > .header
           > .header-info
           > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info
           > :not(.mn-role) {
@@ -59168,6 +59196,22 @@
                   });
               });
           }
+          // A pair that relays its token figures to its last half (a
+          // Thinking + Assistant turn) with one half hidden by the filter or
+          // a search: the shown half keeps the figures (layout.css). Set
+          // here rather than read by a sibling `:has()`, which restyled the
+          // previous node's subtree on every filter and search change.
+          model.seqs.forEach(function (seq) {
+              for (let i = 1; i < seq.length; i++) {
+                  const first = seq[i - 1];
+                  const last = seq[i];
+                  if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                  if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                  if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                  if (!last.el.querySelector(':scope > .header > .header-info > .mn-tok-pair')) continue;
+                  want(first.hidden ? last.el : first.el, 'dag-alone');
+              }
+          });
   
           // The one layout read before the writes (setView's width).
           const view = tracks.length ? document.documentElement.clientWidth : 0;
@@ -77824,9 +77868,9 @@
   }
   
   /* A pair's token figures, repeated in its last half's gutter for the wide
-     layout (below). Hidden everywhere else — on a phone, on a pair split
-     apart (dag-split), and while the first half shows alone — where the
-     first half's own copy shows. */
+     layout (below). Hidden elsewhere — on a phone, on a pair split apart
+     (dag-split), on a first half shown alone — where the first half's own
+     copy shows; a last half shown alone shows it at every width (below). */
   .theme-minimal #transcript .mn-tok-pair {
       display: none;
   }
@@ -77868,6 +77912,26 @@
       display: none;
   }
   
+  /* A Thinking + Assistant pair with one half hidden by the filter or a
+     search: the engine marks the shown half `dag-alone` (minimal_dag.js).
+     Shown alone, the last half is a row of its own (time, role, dot), with
+     the pair's token figures, which are otherwise on the hidden first. */
+  .theme-minimal #transcript .message.pair_last.dag-alone {
+      padding-top: 3px;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info {
+      display: flex;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone::before {
+      display: block;
+  }
+  
+  .theme-minimal #transcript .message.pair_last.dag-alone > .header > .header-info > .mn-tok-pair {
+      display: inline;
+  }
+  
   /* The call half's gutter (time over role) is two lines; the call itself is
      usually one. Left to size the row, the gutter held the output box ~15px
      below its call. Instead it adds no height and hangs into the next half's
@@ -77896,21 +77960,9 @@
          into the next row's time. They move to the last half's gutter
          instead, one line down — under the time and role hanging into it —
          and that row grows to fit them if it must (as the lane tag does in
-         dag.css). Only while that half is shown: a filter or a search that
-         hides the reply leaves the thought with its own figures. */
-      .theme-minimal
-          #transcript
-          .message-node:has(
-              + .message-node
-                  > .message.pair_last:not(.dag-split, .filtered-hidden, .search-hidden)
-                  > .header
-                  > .header-info
-                  > .mn-tok-pair
-          )
-          > .message.pair_first:not(.dag-split)
-          > .header
-          > .header-info
-          > .mn-tok {
+         dag.css). Not while the reply is hidden: a first half shown alone
+         (dag-alone) keeps its own figures, in a gutter of its own height. */
+      .theme-minimal #transcript .message.pair_first:not(.dag-split, .dag-alone) > .header > .header-info > .mn-tok {
           display: none;
       }
   
@@ -77919,26 +77971,23 @@
          own role; with figures to place, the hanging gutter keeps one line. */
       .theme-minimal
           #transcript
-          .message.pair_first:not(.dag-split):has(> .header > .header-info > .mn-tok)
+          .message.pair_first:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok)
           > .header
           > .header-info {
           height: 1.85em;
       }
   
-      /* Shown alone, the first half's gutter has no half below to hang into:
-         it takes its own height, figures included. */
-      .theme-minimal
-          #transcript
-          .message-node:has(+ .message-node > .message.pair_last:is(.filtered-hidden, .search-hidden))
-          > .message.pair_first:has(> .header > .header-info > .mn-tok)
-          > .header
-          > .header-info {
+      .theme-minimal #transcript .message.pair_first.dag-alone > .header > .header-info {
           height: auto;
+      }
+  
+      .theme-minimal #transcript .message.pair_first.dag-alone::before {
+          margin-bottom: 0;
       }
   
       .theme-minimal
           #transcript
-          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info {
           display: flex;
@@ -77947,7 +77996,7 @@
   
       .theme-minimal
           #transcript
-          .message.pair_last:not(.dag-split):has(> .header > .header-info > .mn-tok-pair)
+          .message.pair_last:not(.dag-split, .dag-alone):has(> .header > .header-info > .mn-tok-pair)
           > .header
           > .header-info
           > :not(.mn-tok-pair) {
@@ -80632,12 +80681,13 @@
      row's own gutter (an error pill) or the next row's. The tag moves to the
      result half's gutter instead, one gutter line down: time and role from
      the call, then the tag (and an error pill) from the result, which grows
-     its row if it must rather than overlap the next. Wide layout only. */
+     its row if it must rather than overlap the next. Wide layout only; a
+     half shown alone (dag-alone, layout.css) keeps its own. */
   @media (min-width: 641px) {
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.pair_first:not(.dag-split)
+          .message.dag-in.pair_first:not(.dag-split, .dag-alone)
           > .header
           > .header-info::after {
           content: none;
@@ -80646,7 +80696,7 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info {
           display: flex;
@@ -80656,14 +80706,14 @@
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
+          .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone):not(.error)
           > .header
           > .header-info
           > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
-          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split)
+          .message.dag-in.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
           > .header
           > .header-info
           > :not(.mn-role) {
@@ -87913,6 +87963,22 @@
                   });
               });
           }
+          // A pair that relays its token figures to its last half (a
+          // Thinking + Assistant turn) with one half hidden by the filter or
+          // a search: the shown half keeps the figures (layout.css). Set
+          // here rather than read by a sibling `:has()`, which restyled the
+          // previous node's subtree on every filter and search change.
+          model.seqs.forEach(function (seq) {
+              for (let i = 1; i < seq.length; i++) {
+                  const first = seq[i - 1];
+                  const last = seq[i];
+                  if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                  if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                  if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                  if (!last.el.querySelector(':scope > .header > .header-info > .mn-tok-pair')) continue;
+                  want(first.hidden ? last.el : first.el, 'dag-alone');
+              }
+          });
   
           // The one layout read before the writes (setView's width).
           const view = tracks.length ? document.documentElement.clientWidth : 0;

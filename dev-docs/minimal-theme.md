@@ -293,7 +293,7 @@ A pure function of (DOM, lane modes), in `relayout()`:
 6. **Write** (MutationObserver disconnected; the only layout read,
    the viewport width, happens before it): engine classes (`dag-hidden`,
    `dag-entry`, `dag-block`, `dag-owner`, `dag-in`, `dag-sN`, `dag-lc-x`,
-   `dag-split`, `dag-col`, `dag-colin`, `dag-ack`) diffed per element; `grid-row`,
+   `dag-split`, `dag-alone`, `dag-col`, `dag-colin`, `dag-ack`) diffed per element; `grid-row`,
    `grid-column` and `--dag-tag` only when changed; `--dag-slots` (the rail
    column widens by one `--dag-step` per slot) and `--dag-cols` on the
    stage (and `dag-panes` for phone columns), `dag-wide` / `--dag-min` /
@@ -312,7 +312,14 @@ A pure function of (DOM, lane modes), in `relayout()`:
 
 `dag-split` marks a tool pair whose halves are separated by interleaved rows
 (a synchronous spawn and its result): both halves then show their own gutter
-and dot.
+and dot. `dag-alone` marks the shown half of a pair that relays its token
+figures to its last half (a Thinking + Assistant turn, `.mn-tok-pair`) while
+the filter or a search hides the other half: a first half alone keeps its own
+figures in a gutter of its own height, a last half alone becomes a row of its
+own (time, role, dot) with the relayed copy, at every width. The engine reads
+each card's hiding classes anyway; a sibling `:has()` reading them instead
+restyled the previous node's subtree on every filter and search change (an
+Assistant toggle on a 1,134-card page went from ~96ms to ~181ms).
 
 ## 4. Ownership and triggers
 

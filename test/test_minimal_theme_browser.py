@@ -591,41 +591,66 @@ class TestRowLayout:
         assert phone["toks"] == [["98k+20k", False], ["364", False]]
         assert phone["dot"] == '"· "'
 
-    @pytest.mark.parametrize("hide", ["filter", "search"])
-    def test_a_thought_shown_without_its_reply_keeps_its_tokens(
-        self, page: Page, tmp_path: Path, hide: str
+    @pytest.mark.parametrize("branches", ["main", "interleaved", "columns"])
+    @pytest.mark.parametrize("width", [1200, 400])
+    @pytest.mark.parametrize(
+        "hide", ["reply-filter", "reply-search", "thought-filter", "thought-search"]
+    )
+    def test_a_half_shown_alone_keeps_its_pairs_tokens(
+        self, page: Page, tmp_path: Path, hide: str, width: int, branches: str
     ) -> None:
-        """The pair's figures move to the reply's gutter only while the reply
-        is shown. With the Assistant filter off, or a search matching only
-        the thought, the Thinking card shows its own figures, in a gutter
-        that takes its own height rather than hanging over the next row."""
+        """With one half of a Thinking + reply pair hidden (its type's
+        filter off, or a search that misses it), the shown half carries the
+        pair's figures, once, without running into the next row: a thought
+        alone keeps its own, in a gutter of its own height; a reply alone
+        becomes a row of its own (time, role, dot) with the relayed copy.
+        The engine marks the shown half (``dag-alone``), so no rule has to
+        read the other half's state."""
         source = tmp_path / "short_thinking.jsonl"
         source.write_text(_short_thinking_pair_jsonl("short"), encoding="utf-8")
+        page.set_viewport_size({"width": width, "height": 800})
         page.goto(_render(tmp_path, source).as_uri())
-        if hide == "filter":
+        page.evaluate(
+            "(b) => localStorage.setItem('claude-code-log:branches', b)", branches
+        )
+        page.reload()
+        page.wait_for_function("window.claudeLogDag && window.claudeLogDag.timing()")
+        gone, kept = (
+            ("assistant", "thinking")
+            if hide.startswith("reply")
+            else ("thinking", "assistant")
+        )
+        if hide.endswith("filter"):
             page.click("#filterMessages")
-            page.click('.filter-toggle[data-type="assistant"]')
-        else:  # what a search that misses the reply leaves on it
+            page.click(f'.filter-toggle[data-type="{gone}"]')
+        else:  # what a search that misses one half leaves on it
             page.evaluate(
-                "document.querySelector('#transcript .message.assistant.pair_last')"
+                f"document.querySelector('#transcript .message.{gone}')"
                 ".classList.add('search-hidden')"
             )
-        expect(page.locator("#transcript .message.assistant.pair_last")).to_be_hidden()
-        measure = """() => {
-            const cards = [...document.querySelectorAll('#transcript .message')]
-                .filter(m => m.getClientRects().length);
-            const i = cards.findIndex(m => m.matches('.thinking.pair_first'));
-            const shown = el => [...el.querySelectorAll('.header-info > *')]
-                .filter(c => c.getClientRects().length && c.textContent.trim());
-            const toks = shown(cards[i]).filter(c => c.matches('.mn-tok'));
-            return {
-                toks: toks.map(t => t.textContent),
-                tokBottom: Math.max(...toks.map(t => t.getBoundingClientRect().bottom)),
-                nextTop: Math.min(...shown(cards[i + 1]).map(c => c.getBoundingClientRect().top)),
-            };
-        }"""
-        shown = page.evaluate(measure)
+        expect(page.locator(f"#transcript .message.{gone}")).to_be_hidden()
+        expect(page.locator(f"#transcript .message.{kept}")).to_have_class(
+            re.compile(r"\bdag-alone\b")
+        )
+        shown = page.evaluate(
+            """(kept) => {
+                const cards = [...document.querySelectorAll('#transcript .message')]
+                    .filter(m => m.getClientRects().length);
+                const i = cards.findIndex(m => m.matches('.' + kept));
+                const shown = el => [...el.querySelectorAll('.header-info > *')]
+                    .filter(c => c.getClientRects().length && c.textContent.trim());
+                const toks = shown(cards[i]).filter(c => c.matches('.mn-tok'));
+                return {
+                    toks: toks.map(t => t.textContent),
+                    role: shown(cards[i]).some(c => c.matches('.mn-role')),
+                    tokBottom: Math.max(...toks.map(t => t.getBoundingClientRect().bottom)),
+                    nextTop: Math.min(...shown(cards[i + 1]).map(c => c.getBoundingClientRect().top)),
+                };
+            }""",
+            kept,
+        )
         assert shown["toks"] == ["98k+20k", "364"]
+        assert shown["role"]
         assert shown["tokBottom"] <= shown["nextTop"]
 
     @pytest.mark.parametrize("source", [REPRESENTATIVE, EDGE_CASES, SIDECHAIN])
