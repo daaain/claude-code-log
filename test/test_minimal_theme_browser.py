@@ -479,7 +479,7 @@ class TestRowLayout:
         expect(card.locator(".mn-time")).to_have_text(
             re.compile(r"^\d{2}:\d{2}:\d{2}$")
         )
-        expect(card.locator(".mn-tok")).to_have_text("25 · 120")
+        expect(card.locator(".mn-tok")).to_have_text(["25", "120"])
         # The generic "🤖 Assistant" title is redundant with the gutter.
         expect(card.locator(".header > .mn-title")).to_be_hidden()
         # The gutter sits left of the content, the dot between them.

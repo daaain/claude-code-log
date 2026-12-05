@@ -46,7 +46,7 @@
 
     /* Row geometry: gutter, rail, and the narrower pair used inside a
        nested sub-agent group (mockup .row / .nest .row). The gutters carry
-       the role icon (--ic plus its gap) beside a label of ~10 characters. */
+       the token figures on two lines (for example, 98k+20k over 364). */
     --ic: 12px;
     --ic-gap: 3px;
     --gut: 72px;
