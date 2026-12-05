@@ -11,7 +11,7 @@
     <meta name='viewport' content='width=device-width, initial-scale=1.0'>
     <title>{{ title }}</title>
     {% from 'components/session_nav.html' import render_session_nav %}
-    {% from 'components/archive_search_link.html' import archive_search_link as render_archive_search_link %}
+    {% from 'components/archive_search_link.html' import archive_search_link as render_archive_search_link %}{% if minimal %}{% from 'components/minimal/tokens.html' import mn_tokens %}{% endif %}
     <style>
 {% include 'components/global_styles.css' %}
 {% include 'components/message_styles.css' %}
@@ -240,8 +240,8 @@
                     <span class='timestamp'{% if message.meta and message.meta.timestamp %} data-timestamp='{{ message.meta.timestamp }}'{% if message.pair_duration %} data-duration='{{ message.pair_duration }}'{% endif %}{% endif %}>{{ formatted_timestamp }}</span>{% if minimal %}<span class='mn-time'>{{ mn_gutter_time(formatted_timestamp) }}</span>{% endif %}
                 </div>
                 {% if message.token_usage %}
-                <span class='token-usage'>{{ message.token_usage }}</span>{% if minimal %}{% set tok_parts = mn_compact_token_parts(message.token_usage) %}<span class='mn-tok' title='{{ mn_token_tooltip(message.token_usage) }}'>{{ tok_parts[0] }}</span><span class='mn-tok mn-tok-out' title='{{ mn_token_tooltip(message.token_usage) }}'>{{ tok_parts[1] }}</span>{% endif %}
-                {% endif %}
+                <span class='token-usage'>{{ message.token_usage }}</span>{% if minimal %}{{ mn_tokens(message.token_usage) }}{% endif %}
+                {% endif %}{% if minimal and message.pair_token_usage %}{{ mn_tokens(message.pair_token_usage, ' mn-tok-pair') }}{% endif %}
             </div>
         </div>
         {% if message.meta %}<div class='debug-info'>{{ message.meta.uuid[:12] }}{% if message.meta.parent_uuid %} &rarr; {{ message.meta.parent_uuid[:12] }}{% elif message.content.compact_logical_parent_uuid %} <span title='logical parent (across /compact)'>&#8674;</span> {{ message.content.compact_logical_parent_uuid[:12] }}{% endif %}</div>{% endif %}

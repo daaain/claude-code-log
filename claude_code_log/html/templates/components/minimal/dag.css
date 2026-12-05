@@ -316,7 +316,7 @@
         .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
         > .header
         > .header-info
-        > *,
+        > :not(.mn-tok-pair),
     .theme-minimal
         .mn-stage.dag-on
         #transcript

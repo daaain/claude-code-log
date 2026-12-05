@@ -405,6 +405,13 @@
     color: var(--muted);
 }
 
+/* A pair's token figures, repeated in its last half's gutter for the wide
+   layout (below). Hidden everywhere else — on a phone, and on a card whose
+   pairing was undone — where the first half's own copy shows. */
+.theme-minimal #transcript .mn-tok-pair {
+    display: none;
+}
+
 .theme-minimal #transcript .message > .debug-info {
     grid-column: 3;
     grid-row: 2;
@@ -463,6 +470,45 @@
        without moving it. */
     .theme-minimal #transcript .message.pair_first::before {
         margin-bottom: calc(-0.7em - 3.5px);
+    }
+
+    /* A Thinking + Assistant pair's token figures make that hanging gutter
+       four lines, and a short pair is shorter than that: the figures ran
+       into the next row's time. They move to the last half's gutter
+       instead, one line down — under the time and role hanging into it —
+       and that row grows to fit them if it must (as the lane tag does in
+       dag.css). */
+    .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+        display: none;
+    }
+
+    /* …which assumes the first half is at least a line tall. A redacted
+       thought has no text and is not, so its pair's figures landed on its
+       own role; with figures to place, the hanging gutter keeps one line. */
+    .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+        height: 1.85em;
+    }
+
+    .theme-minimal
+        #transcript
+        .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+        > .header
+        > .header-info {
+        display: flex;
+        padding-top: 1.85em;
+    }
+
+    .theme-minimal
+        #transcript
+        .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+        > .header
+        > .header-info
+        > :not(.mn-tok-pair) {
+        display: none;
+    }
+
+    .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+        display: inline;
     }
 }
 
@@ -1117,6 +1163,12 @@
         align-items: baseline;
         gap: 8px;
         padding-left: 4px;
+    }
+
+    /* On one line the two token figures need their separator back:
+       `98k+20k · 364`, not two loose numbers. */
+    .theme-minimal #transcript .mn-tok-out::before {
+        content: "· ";
     }
 
     .theme-minimal #transcript .mn-role {

@@ -24905,7 +24905,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -31573,7 +31574,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -32332,6 +32334,13 @@
       color: var(--muted);
   }
   
+  /* A pair's token figures, repeated in its last half's gutter for the wide
+     layout (below). Hidden everywhere else — on a phone, and on a card whose
+     pairing was undone — where the first half's own copy shows. */
+  .theme-minimal #transcript .mn-tok-pair {
+      display: none;
+  }
+  
   .theme-minimal #transcript .message > .debug-info {
       grid-column: 3;
       grid-row: 2;
@@ -32390,6 +32399,45 @@
          without moving it. */
       .theme-minimal #transcript .message.pair_first::before {
           margin-bottom: calc(-0.7em - 3.5px);
+      }
+  
+      /* A Thinking + Assistant pair's token figures make that hanging gutter
+         four lines, and a short pair is shorter than that: the figures ran
+         into the next row's time. They move to the last half's gutter
+         instead, one line down — under the time and role hanging into it —
+         and that row grows to fit them if it must (as the lane tag does in
+         dag.css). */
+      .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+          display: none;
+      }
+  
+      /* …which assumes the first half is at least a line tall. A redacted
+         thought has no text and is not, so its pair's figures landed on its
+         own role; with figures to place, the hanging gutter keeps one line. */
+      .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+          height: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info {
+          display: flex;
+          padding-top: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info
+          > :not(.mn-tok-pair) {
+          display: none;
+      }
+  
+      .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+          display: inline;
       }
   }
   
@@ -33044,6 +33092,12 @@
           align-items: baseline;
           gap: 8px;
           padding-left: 4px;
+      }
+  
+      /* On one line the two token figures need their separator back:
+         `98k+20k · 364`, not two loose numbers. */
+      .theme-minimal #transcript .mn-tok-out::before {
+          content: "· ";
       }
   
       .theme-minimal #transcript .mn-role {
@@ -35087,7 +35141,7 @@
           .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
           > .header
           > .header-info
-          > *,
+          > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
@@ -47784,7 +47838,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -48543,6 +48598,13 @@
       color: var(--muted);
   }
   
+  /* A pair's token figures, repeated in its last half's gutter for the wide
+     layout (below). Hidden everywhere else — on a phone, and on a card whose
+     pairing was undone — where the first half's own copy shows. */
+  .theme-minimal #transcript .mn-tok-pair {
+      display: none;
+  }
+  
   .theme-minimal #transcript .message > .debug-info {
       grid-column: 3;
       grid-row: 2;
@@ -48601,6 +48663,45 @@
          without moving it. */
       .theme-minimal #transcript .message.pair_first::before {
           margin-bottom: calc(-0.7em - 3.5px);
+      }
+  
+      /* A Thinking + Assistant pair's token figures make that hanging gutter
+         four lines, and a short pair is shorter than that: the figures ran
+         into the next row's time. They move to the last half's gutter
+         instead, one line down — under the time and role hanging into it —
+         and that row grows to fit them if it must (as the lane tag does in
+         dag.css). */
+      .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+          display: none;
+      }
+  
+      /* …which assumes the first half is at least a line tall. A redacted
+         thought has no text and is not, so its pair's figures landed on its
+         own role; with figures to place, the hanging gutter keeps one line. */
+      .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+          height: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info {
+          display: flex;
+          padding-top: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info
+          > :not(.mn-tok-pair) {
+          display: none;
+      }
+  
+      .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+          display: inline;
       }
   }
   
@@ -49255,6 +49356,12 @@
           align-items: baseline;
           gap: 8px;
           padding-left: 4px;
+      }
+  
+      /* On one line the two token figures need their separator back:
+         `98k+20k · 364`, not two loose numbers. */
+      .theme-minimal #transcript .mn-tok-out::before {
+          content: "· ";
       }
   
       .theme-minimal #transcript .mn-role {
@@ -51298,7 +51405,7 @@
           .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
           > .header
           > .header-info
-          > *,
+          > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
@@ -61290,7 +61397,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -62505,7 +62613,7 @@
   </head>
   
   <body class='theme-minimal mn-page mn-index'>
-      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - alpha</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
+      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - alpha</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
               <button type='button' class='on' data-mn-theme='auto' aria-pressed='true' aria-label='Follow system' title='Follow system'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' aria-hidden='true'><circle cx='8' cy='8' r='5.5'></circle><path d='M8 2.5a5.5 5.5 0 0 1 0 11z' fill='currentColor'></path></svg></button>
               <button type='button' data-mn-theme='light' aria-pressed='false' aria-label='Light' title='Light'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><circle cx='8' cy='8' r='3'></circle><path d='M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1'></path></svg></button>
               <button type='button' data-mn-theme='dark' aria-pressed='false' aria-label='Dark' title='Dark'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round' aria-hidden='true'><path d='M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z'></path></svg></button>
@@ -63701,7 +63809,7 @@
           
           <div class='project-card mn-project'>
               <details class='mn-pdetails'><summary class='mn-prow'><span class='project-name'><a href='./-Users-test-project-alpha/combined_transcripts.html'>alpha</a></span>
-              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
+              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
               </summary>
               <div class='mn-sessions'>
                   <a class='session-link mn-srow' href='./-Users-test-project-alpha/session-session-abc12345.html'><span class='mn-sgut' title='2025-01-15 10:00:00 (UTC)'><span class='mn-sd'></span><span class='mn-st'></span></span><span class='mn-sbody'><span class='session-link-title'>Test session summary</span><span class='session-preview'>Hello, this is a test</span><span class='session-link-meta'>session- · 10 msgs</span></span></a>
@@ -65385,7 +65493,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -66600,7 +66709,7 @@
   </head>
   
   <body class='theme-minimal mn-page mn-index'>
-      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects</h1><span class='mn-smeta'>3 projects · 9 files · 86 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-16T10:00:00Z'>2025-01-01 – 2025-01-16</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
+      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects</h1><span class='mn-smeta'>3 projects · 9 files · 86 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-16T10:00:00Z'>2025-01-01 – 2025-01-16</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
               <button type='button' class='on' data-mn-theme='auto' aria-pressed='true' aria-label='Follow system' title='Follow system'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' aria-hidden='true'><circle cx='8' cy='8' r='5.5'></circle><path d='M8 2.5a5.5 5.5 0 0 1 0 11z' fill='currentColor'></path></svg></button>
               <button type='button' data-mn-theme='light' aria-pressed='false' aria-label='Light' title='Light'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><circle cx='8' cy='8' r='3'></circle><path d='M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1'></path></svg></button>
               <button type='button' data-mn-theme='dark' aria-pressed='false' aria-label='Dark' title='Dark'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round' aria-hidden='true'><path d='M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z'></path></svg></button>
@@ -67796,7 +67905,7 @@
           
           <div class='project-card mn-project'>
               <details class='mn-pdetails'><summary class='mn-prow'><span class='project-name'><a href='./-Users-test-project-alpha/combined_transcripts.html'>alpha</a></span>
-              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
+              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>1 session · 42 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
               </summary>
               <div class='mn-sessions'>
                   <a class='session-link mn-srow' href='./-Users-test-project-alpha/session-session-abc12345.html'><span class='mn-sgut' title='2025-01-15 10:00:00 (UTC)'><span class='mn-sd'></span><span class='mn-st'></span></span><span class='mn-sbody'><span class='session-link-title'>Test session summary</span><span class='session-preview'>Hello, this is a test</span><span class='session-link-meta'>session- · 10 msgs</span></span></a>
@@ -69496,7 +69605,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -70711,7 +70821,7 @@
   </head>
   
   <body class='theme-minimal mn-page mn-index'>
-      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - test</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
+      <header class='mn-top'><div class='mn-title-row'><h1>Claude Code Projects - test</h1><span class='mn-smeta'>2 projects · 8 files · 67 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span><span class='mn-sp'></span><div class='mn-seg mn-seg-icons' role='group' aria-label='Colour theme'>
               <button type='button' class='on' data-mn-theme='auto' aria-pressed='true' aria-label='Follow system' title='Follow system'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' aria-hidden='true'><circle cx='8' cy='8' r='5.5'></circle><path d='M8 2.5a5.5 5.5 0 0 1 0 11z' fill='currentColor'></path></svg></button>
               <button type='button' data-mn-theme='light' aria-pressed='false' aria-label='Light' title='Light'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' aria-hidden='true'><circle cx='8' cy='8' r='3'></circle><path d='M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1'></path></svg></button>
               <button type='button' data-mn-theme='dark' aria-pressed='false' aria-label='Dark' title='Dark'><svg width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linejoin='round' aria-hidden='true'><path d='M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z'></path></svg></button>
@@ -71909,7 +72019,7 @@
           <li class='project-tree-leaf'>
               <div class='project-card mn-project'>
               <details class='mn-pdetails'><summary class='mn-prow'><span class='project-name'><a href='./-Users-test-project-alpha/combined_transcripts.html'>alpha</a></span>
-              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>2 sessions · 42 msgs · 3k in · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
+              <span class='project-stats mn-pmeta' title='5 transcript files · 42 messages · Input: 1000 | Output: 2000 | Cache Creation: 500 | Cache Read: 1500 · 2025-01-01 09:00:00 to 2025-01-15 10:00:00 (UTC)'>2 sessions · 42 msgs · 1.5k new · 2k out · <span class='mn-when' data-mn-from='2025-01-01T09:00:00Z' data-mn-to='2025-01-15T10:00:00Z'>2025-01-01 – 2025-01-15</span></span>
               <span class='project-teams mn-pextra'>teams <code>blue</code> <code>red</code></span>
               </summary>
               <div class='mn-sessions'>
@@ -76895,7 +77005,8 @@
   
       /* Row geometry: gutter, rail, and the narrower pair used inside a
          nested sub-agent group (mockup .row / .nest .row). The gutters carry
-         the token figures on two lines (for example, 98k+20k over 364). */
+         the role icon (--ic plus its gap) beside a label of ~10 characters,
+         and a turn's token figures on two lines (98k+20k over 364). */
       --ic: 12px;
       --ic-gap: 3px;
       --gut: 72px;
@@ -77654,6 +77765,13 @@
       color: var(--muted);
   }
   
+  /* A pair's token figures, repeated in its last half's gutter for the wide
+     layout (below). Hidden everywhere else — on a phone, and on a card whose
+     pairing was undone — where the first half's own copy shows. */
+  .theme-minimal #transcript .mn-tok-pair {
+      display: none;
+  }
+  
   .theme-minimal #transcript .message > .debug-info {
       grid-column: 3;
       grid-row: 2;
@@ -77712,6 +77830,45 @@
          without moving it. */
       .theme-minimal #transcript .message.pair_first::before {
           margin-bottom: calc(-0.7em - 3.5px);
+      }
+  
+      /* A Thinking + Assistant pair's token figures make that hanging gutter
+         four lines, and a short pair is shorter than that: the figures ran
+         into the next row's time. They move to the last half's gutter
+         instead, one line down — under the time and role hanging into it —
+         and that row grows to fit them if it must (as the lane tag does in
+         dag.css). */
+      .theme-minimal #transcript .message.pair_first > .header > .header-info > .mn-tok {
+          display: none;
+      }
+  
+      /* …which assumes the first half is at least a line tall. A redacted
+         thought has no text and is not, so its pair's figures landed on its
+         own role; with figures to place, the hanging gutter keeps one line. */
+      .theme-minimal #transcript .message.pair_first:has(> .header > .header-info > .mn-tok) > .header > .header-info {
+          height: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info {
+          display: flex;
+          padding-top: 1.85em;
+      }
+  
+      .theme-minimal
+          #transcript
+          .message.pair_last:has(> .header > .header-info > .mn-tok-pair)
+          > .header
+          > .header-info
+          > :not(.mn-tok-pair) {
+          display: none;
+      }
+  
+      .theme-minimal #transcript .message.pair_last > .header > .header-info > .mn-tok-pair {
+          display: inline;
       }
   }
   
@@ -78366,6 +78523,12 @@
           align-items: baseline;
           gap: 8px;
           padding-left: 4px;
+      }
+  
+      /* On one line the two token figures need their separator back:
+         `98k+20k · 364`, not two loose numbers. */
+      .theme-minimal #transcript .mn-tok-out::before {
+          content: "· ";
       }
   
       .theme-minimal #transcript .mn-role {
@@ -80409,7 +80572,7 @@
           .message.dag-in:is(.pair_middle, .pair_last):not(.dag-split):not(.error)
           > .header
           > .header-info
-          > *,
+          > :not(.mn-tok-pair),
       .theme-minimal
           .mn-stage.dag-on
           #transcript
@@ -81120,7 +81283,7 @@
       </script>
   
       <header class='mn-top'>
-      <div class='mn-title-row'><h1 id="title">Test Transcript</h1><span class='mn-pill' title='Main agent model'>claude-3-sonnet-20240229</span><span class='mn-smeta'>test_ses · 2025-07-03 15:50:07 - 2025-07-03 16:10:07 · 11 msgs · 218 in · 445 out</span></div>
+      <div class='mn-title-row'><h1 id="title">Test Transcript</h1><span class='mn-pill' title='Main agent model'>claude-3-sonnet-20240229</span><span class='mn-smeta'>test_ses · 2025-07-03 15:50:07 - 2025-07-03 16:10:07 · 11 msgs · 78 peak · 218 new · 445 out</span></div>
       </header>
       <nav class='mn-toolbar' aria-label='Transcript tools'>
           <div class='mn-seg mn-depth' role='group' aria-label='Fold depth'>

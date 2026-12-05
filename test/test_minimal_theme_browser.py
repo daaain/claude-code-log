@@ -53,6 +53,62 @@ def _render(tmp_path: Path, source: Path, name: str = "minimal.html") -> Path:
     return out
 
 
+def _short_thinking_pair_jsonl(thought: str) -> str:
+    """A prompt, a one-line thought paired with a one-line reply (the
+    issue #405 usage), then the next prompt."""
+    import json
+
+    def entry(uuid: str, parent: str | None, ts: str, kind: str, **rest: object):
+        return {
+            "type": kind,
+            "uuid": uuid,
+            "parentUuid": parent,
+            "sessionId": "sess-short-pair",
+            "timestamp": f"2026-11-01T10:00:{ts}Z",
+            "isSidechain": False,
+            "userType": "external",
+            "cwd": "/tmp/p",
+            "version": "2.0.0",
+            **rest,
+        }
+
+    def user(uuid: str, parent: str | None, ts: str, text: str):
+        content = [{"type": "text", "text": text}]
+        return entry(
+            uuid, parent, ts, "user", message={"role": "user", "content": content}
+        )
+
+    def assistant(uuid: str, parent: str, ts: str, block: dict[str, str]):
+        usage = {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 20012,
+            "cache_read_input_tokens": 97521,
+            "output_tokens": 364,
+        }
+        message = {
+            "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4",
+            "content": [block],
+            "usage": usage,
+        }
+        return entry(uuid, parent, ts, "assistant", requestId="req-1", message=message)
+
+    rows = [
+        user("u1", None, "00", "hello there"),
+        assistant(
+            "t1",
+            "u1",
+            "05",
+            {"type": "thinking", "thinking": thought, "signature": "x"},
+        ),
+        assistant("a1", "t1", "06", {"type": "text", "text": "Ok."}),
+        user("u2", "a1", "10", "next prompt"),
+    ]
+    return "\n".join(json.dumps(row) for row in rows) + "\n"
+
+
 def _open(page: Page, path: Path) -> None:
     """Load a page with no stored colour-scheme choice.
 
@@ -492,6 +548,48 @@ class TestRowLayout:
             }"""
         )
         assert boxes[0] <= boxes[1]
+
+    # A redacted thought has no text at all: its card is ~3px tall.
+    @pytest.mark.parametrize("thought", ["short", ""])
+    def test_a_short_thinking_pairs_tokens_stay_out_of_the_next_row(
+        self, page: Page, tmp_path: Path, thought: str
+    ) -> None:
+        """A pair's first-half gutter hangs into its last half. With the
+        pair's two token lines that made four, more than a short Thinking +
+        reply is tall: the output figure printed over the next row's time.
+        Wide, the figures sit in the last half's gutter, which grows to fit;
+        on a phone they stay on the first half's line, joined by a ``·``."""
+        source = tmp_path / "short_thinking.jsonl"
+        source.write_text(_short_thinking_pair_jsonl(thought), encoding="utf-8")
+        page.goto(_render(tmp_path, source).as_uri())
+        measure = """() => {
+            const cards = [...document.querySelectorAll('#transcript .message')]
+                .filter(m => m.getClientRects().length);
+            const i = cards.findIndex(m => m.matches('.thinking.pair_first'));
+            const shown = el => [...el.querySelectorAll('.header-info > *')]
+                .filter(c => c.getClientRects().length && c.textContent.trim());
+            const toks = [cards[i], cards[i + 1]].flatMap(m =>
+                shown(m).filter(c => c.matches('.mn-tok')));
+            const next = cards[i + 2];
+            return {
+                toks: toks.map(t => [t.textContent, t.closest('.message').classList.contains('pair_last')]),
+                tokBottom: Math.max(...toks.map(t => t.getBoundingClientRect().bottom)),
+                nextTop: Math.min(...shown(next).map(c => c.getBoundingClientRect().top)),
+                roleBottom: cards[i].querySelector('.mn-role').getBoundingClientRect().bottom,
+                tokTop: Math.min(...toks.map(t => t.getBoundingClientRect().top)),
+                dot: getComputedStyle(toks[toks.length - 1], '::before').content,
+            };
+        }"""
+        wide = page.evaluate(measure)
+        assert wide["toks"] == [["98k+20k", True], ["364", True]]
+        assert wide["tokBottom"] <= wide["nextTop"]
+        # …and below the pair's own role, which hangs into the same gutter.
+        assert wide["roleBottom"] <= wide["tokTop"] + 1
+
+        page.set_viewport_size({"width": 400, "height": 800})
+        phone = page.evaluate(measure)
+        assert phone["toks"] == [["98k+20k", False], ["364", False]]
+        assert phone["dot"] == '"· "'
 
     @pytest.mark.parametrize("source", [REPRESENTATIVE, EDGE_CASES, SIDECHAIN])
     def test_no_horizontal_scroll_at_phone_width(

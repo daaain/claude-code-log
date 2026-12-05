@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Callable, Iterable, Mapping, Optional, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeVar
 
 from .models import (
     ContentItem,
@@ -309,6 +309,20 @@ def format_duration(total_seconds: float) -> str:
     minutes = int(total_seconds // 60)
     seconds = int(total_seconds % 60)
     return f"{minutes}m {seconds}s"
+
+
+def turn_context_tokens(usage: Any) -> int:
+    """The context one API turn sent: input + cache creation + cache read.
+
+    The session-level *peak* is the largest of these over a session's
+    main-thread turns — how full its context got, which the summed totals
+    cannot say (each turn's cache read counts the same context again).
+    """
+    return (
+        (getattr(usage, "input_tokens", 0) or 0)
+        + (getattr(usage, "cache_creation_input_tokens", 0) or 0)
+        + (getattr(usage, "cache_read_input_tokens", 0) or 0)
+    )
 
 
 def compact_count(value: int, *, decimal_threshold: int = 100) -> str:

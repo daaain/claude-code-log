@@ -1005,3 +1005,49 @@ def test_a_nested_scope_joins_the_outer_one(project: Path) -> None:
         assert len(_spools(manager.db_path)) == 1
     assert _rows_by_file(manager.db_path).keys() == {f.name for f in files}
     assert _spools(manager.db_path) == []
+
+
+def test_migration_019_fills_the_peak_of_sessions_cached_before_it(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Migration 019 adds ``sessions.peak_context_tokens``. A session whose
+    files never change again would keep it NULL for good, so the migration
+    zeroes every project's total (as 016 does), and the next run refreshes
+    each project in full from the cached entries, filling the column
+    without re-parsing a file."""
+    from claude_code_log.migrations.runner import (
+        get_applied_migrations,
+        run_migrations,
+    )
+
+    projects_dir = project.parent
+    db_path = projects_dir / "cache.db"
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(db_path))
+    _pass(projects_dir)
+
+    # The cache as it was before 019: no such column.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("ALTER TABLE sessions DROP COLUMN peak_context_tokens")
+        conn.execute("DELETE FROM _schema_version WHERE version = 19")
+    assert run_migrations(db_path) == 1
+    with sqlite3.connect(db_path) as conn:
+        assert 19 in {version for version, _ in get_applied_migrations(conn)}
+        assert conn.execute(
+            "SELECT DISTINCT peak_context_tokens FROM sessions"
+        ).fetchall() == [(None,)]
+        assert conn.execute("SELECT total_message_count FROM projects").fetchone() == (
+            0,
+        )
+
+    manager = _manager(project)
+    files = sorted(project.glob("*.jsonl"))
+    assert manager.get_modified_files(files) == []  # no file re-parsed
+    assert converter.ensure_fresh_cache(project, manager, silent=True)
+    data = manager.get_cached_project_data()
+    assert data is not None
+    # Each session's one assistant turn sent 10 input tokens.
+    assert {sid: s.peak_context_tokens for sid, s in data.sessions.items()} == {
+        "sess-alpha": 10,
+        "sess-beta": 10,
+    }
+    assert data.total_message_count == 4

@@ -318,11 +318,49 @@ class TestHelpers:
         assert minimal_theme.project_meta(_project()) == [
             "3 files",
             "1,234 msgs",
-            "1.5M in",
+            # New input (uncached + cache creation), not the cumulative
+            # 1.5M of cache reads, which only says how long the work ran.
+            "1.5k new",
             "2.5k out",
         ]
         one = _project(sessions=[{"id": "a"}])
         assert minimal_theme.project_meta(one)[0] == "1 session"
+
+    def test_index_session_rows_show_peak_new_and_out(self) -> None:
+        project = _project(
+            sessions=[
+                {
+                    "id": "aaaaaaaa-1",
+                    "first_timestamp": "2025-01-01T09:00:00Z",
+                    "message_count": 120,
+                    "first_user_message": "hi",
+                    "total_input_tokens": 3_000,
+                    "total_cache_creation_tokens": 167_000,
+                    "total_output_tokens": 22_500,
+                    "peak_context_tokens": 183_400,
+                },
+                {
+                    # A row from before migration 019, or a Codex session:
+                    # no known peak, the rest as usual.
+                    "id": "bbbbbbbb-2",
+                    "first_timestamp": "2025-01-02T09:00:00Z",
+                    "message_count": 7,
+                    "first_user_message": "later",
+                    "total_input_tokens": 25_000,
+                    "total_output_tokens": 878,
+                    "peak_context_tokens": None,
+                },
+            ]
+        )
+        rows = {r["short_id"]: r["meta"] for r in minimal_theme.index_sessions(project)}
+        assert rows["aaaaaaaa"] == [
+            "aaaaaaaa",
+            "120 msgs",
+            "183k peak",
+            "170k new",
+            "22.5k out",
+        ]
+        assert rows["bbbbbbbb"] == ["bbbbbbbb", "7 msgs", "25k new", "878 out"]
 
     def test_index_sessions_newest_first_with_links(self) -> None:
         project = _project(
