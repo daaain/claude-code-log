@@ -162,6 +162,28 @@ class TestArchiveSearchBrowser:
         assert page.is_hidden("#app")
         assert "claude-code-log serve" in page.inner_text("#setup")
 
+    @pytest.mark.parametrize(
+        ("available", "reason"),
+        [(True, "index not built"), (False, "SQLite was built without FTS5")],
+    )
+    def test_rebuild_hint_requires_fts5(
+        self, page: Any, generated_archive: Path, available: bool, reason: str
+    ) -> None:
+        page.route(
+            "**/api/ping",
+            lambda route: route.fulfill(
+                json={
+                    "index": {"ready": False, "available": available, "reason": reason}
+                }
+            ),
+        )
+        with self._serve(generated_archive) as server:
+            page.goto(f"{server.url}/search.html")
+            _wait_ready(page)
+            status = page.inner_text("#status")
+            assert reason in status
+            assert ("--no-convert" in status) == available
+
     def test_search_finds_results_and_updates_the_url(
         self, page: Any, generated_archive: Path
     ) -> None:
