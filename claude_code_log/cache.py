@@ -604,9 +604,10 @@ def _fingerprints_match(cached: str, current: str) -> bool:
 # its name. Bump it and every cached blob is re-parsed once. Leave it alone
 # for field additions/removals/renames — those move the digest by
 # themselves, which is the point.
-_CONTENT_SCHEMA_SALT = (
-    "3"  # 2: Read results drop toolUseResult.file.base64; 3: images in image_blobs
-)
+# 2: Read results drop toolUseResult.file.base64.
+# 3: Images in image_blobs.
+# 4: Reparse Remote Control entries previously skipped without a version (#431).
+_CONTENT_SCHEMA_SALT = "4"
 
 
 def _nested_models(annotation: object) -> Generator[type[BaseModel], None, None]:
