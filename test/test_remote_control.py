@@ -16,3 +16,10 @@ def test_remote_control_session_keeps_all_entries():
         "system",
         "assistant",
     ]
+
+    assert [entry.version for entry in entries if entry.type != "system"] == [
+        "2.1.328",
+        "",
+        "",
+        "2.1.328",
+    ]
