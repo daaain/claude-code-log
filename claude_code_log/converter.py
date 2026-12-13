@@ -42,6 +42,7 @@ from .utils import (
     collect_trunk_session_ids,
     format_timestamp_range,
     get_parent_session_id,
+    is_activity_entry,
     get_project_display_name,
     is_agent_session,
     parse_date_bounds,
@@ -2519,6 +2520,10 @@ def compute_session_data(
     # regardless of which session it ended up in. Mirrors
     # ``compute_project_aggregates``.
     seen_request_ids: set[str] = set()
+    # Each session's newest activity entry: it replaces the newest-entry
+    # ``last_timestamp`` at the end, so only a session without any
+    # activity keeps that (is_activity_entry).
+    last_activity: Dict[str, str] = {}
 
     for message in messages:
         if not hasattr(message, "sessionId") or isinstance(
@@ -2555,6 +2560,10 @@ def compute_session_data(
         # The latest, not the last: the order is the DAG's, not the clock's.
         if current_timestamp > cache.last_timestamp:
             cache.last_timestamp = current_timestamp
+        if is_activity_entry(message) and current_timestamp > (
+            last_activity.get(session_id, "")
+        ):
+            last_activity[session_id] = current_timestamp
 
         # Teammates: first non-None teamName per session wins.
         if not cache.team_name:
@@ -2600,6 +2609,8 @@ def compute_session_data(
                     if context > (cache.peak_context_tokens or 0):
                         cache.peak_context_tokens = context
 
+    for session_id, timestamp in last_activity.items():
+        result[session_id].last_timestamp = timestamp
     return result
 
 
@@ -2684,6 +2695,10 @@ def compute_project_aggregates(messages: List[TranscriptEntry]) -> Dict[str, Any
     including ``PassthroughTranscriptEntry`` and every other entry
     type. The cache path always reported this; per D2 the projects
     index now agrees.
+
+    ``latest_timestamp`` is the project's last activity, by the rule
+    ``compute_session_data`` applies to its sessions: the newest
+    ``is_activity_entry`` entry, else the newest entry.
     """
     total_input_tokens = 0
     total_output_tokens = 0
@@ -2691,6 +2706,7 @@ def compute_project_aggregates(messages: List[TranscriptEntry]) -> Dict[str, Any
     total_cache_read_tokens = 0
     earliest_timestamp = ""
     latest_timestamp = ""
+    latest_activity = ""
     seen_request_ids: set[str] = set()
 
     for message in messages:
@@ -2701,6 +2717,8 @@ def compute_project_aggregates(messages: List[TranscriptEntry]) -> Dict[str, Any
                     latest_timestamp = ts
                 if not earliest_timestamp or ts < earliest_timestamp:
                     earliest_timestamp = ts
+                if is_activity_entry(message) and ts > latest_activity:
+                    latest_activity = ts
 
         if message.type == "assistant" and hasattr(message, "message"):
             assistant_message = getattr(message, "message")
@@ -2726,7 +2744,7 @@ def compute_project_aggregates(messages: List[TranscriptEntry]) -> Dict[str, Any
         "total_cache_creation_tokens": total_cache_creation_tokens,
         "total_cache_read_tokens": total_cache_read_tokens,
         "earliest_timestamp": earliest_timestamp,
-        "latest_timestamp": latest_timestamp,
+        "latest_timestamp": latest_activity or latest_timestamp,
     }
 
 
@@ -4651,6 +4669,13 @@ def _incremental_cache_refresh(
     cached_project = cache_manager.get_cached_project_data()
     if cached_project is None or cached_project.total_message_count <= 0:
         return False
+    # A project without conversation has its newest entry as its last
+    # activity (compute_project_aggregates), and whether the cached
+    # latest_timestamp is that fallback or real activity decides how new
+    # entries move it. Only such a project leaves it in doubt, and it is
+    # small: the full path settles it.
+    if not cache_manager.has_activity_entries():
+        return False
 
     # Deleted source files mean archival semantics — full path's job.
     on_disk_names = {f.name for f in session_jsonl_files}
@@ -4975,7 +5000,9 @@ def _incremental_cache_refresh(
         # differ byte-wise from what compute_project_aggregates yields).
         # Every new timestamp is in a modified file, and modified files
         # are all in the closure, so partial_entries covers the
-        # extension candidates — attachments included.
+        # extension candidates — attachments included. The latest is last
+        # activity (compute_project_aggregates), and a project here has
+        # some (the decline above), so only an activity entry extends it.
         earliest = cached_project.earliest_timestamp
         latest = cached_project.latest_timestamp
         for e in partial_entries:
@@ -4983,7 +5010,7 @@ def _incremental_cache_refresh(
             if ts:
                 if not earliest or ts < earliest:
                     earliest = ts
-                if not latest or ts > latest:
+                if is_activity_entry(e) and ts > latest:
                     latest = ts
 
         cache_manager.update_session_cache(p_rows)

@@ -19,6 +19,7 @@ from .models import (
     UserTranscriptEntry,
 )
 from .factories import (
+    COMPACTED_SUMMARY_PREFIX,
     IDE_DIAGNOSTICS_PATTERN,
     IDE_OPENED_FILE_PATTERN,
     IDE_SELECTION_PATTERN,
@@ -1203,6 +1204,44 @@ def get_warmup_session_ids(messages: list[TranscriptEntry]) -> set[str]:
             warmup_sessions.add(session_id)
 
     return warmup_sessions
+
+
+ACTIVITY_ENTRY_TYPES = frozenset({"user", "assistant", "queue-operation"})
+"""Entry types whose timestamp can mean a session was in use (see
+:func:`is_activity_entry`, which also leaves out compaction summaries)."""
+
+
+def is_activity_entry(entry: TranscriptEntry) -> bool:
+    """Whether ``entry``'s timestamp means its session was in use.
+
+    A session's last activity (``SessionCacheData.last_timestamp``, which
+    orders recents and starts its prompt-cache countdown) and a project's
+    (``latest_timestamp``, its card's "last interaction") are the newest
+    timestamp among these entries; a session without any falls back to
+    its newest entry. Every other entry reports on a session rather than
+    continuing it: turn durations, hook and away summaries, PR links, and
+    notices Claude Code appends to every running session at once, such as
+    a plugin being installed. Counting those made sessions untouched for
+    days jump to the top of recents.
+
+    A compaction's summary is a user entry but not activity either:
+    Claude Code compacts idle sessions too, and the summary is not cached
+    until the next reply writes it, so after a compaction only the
+    session's system prompt and tools can still be warm. Recognised as
+    the factory does (``create_compacted_summary_message``): a first
+    text item starting with ``COMPACTED_SUMMARY_PREFIX``.
+    """
+    if entry.type not in ACTIVITY_ENTRY_TYPES:
+        return False
+    if isinstance(entry, UserTranscriptEntry):
+        content = entry.message.content
+        if (
+            content
+            and isinstance(content[0], TextContent)
+            and content[0].text.startswith(COMPACTED_SUMMARY_PREFIX)
+        ):
+            return False
+    return True
 
 
 def coalesce_trunk_session_id(
