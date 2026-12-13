@@ -146,6 +146,27 @@ def test_wal_maintenance_never_runs_the_migrations(
     cache_module.trim_oversized_wal(db_path)
 
 
+def test_a_lease_on_an_sqlite_the_cache_cannot_use_falls_back(
+    projects: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An SQLite without JSON1 passes the CLI's version check and fails at
+    the migrations. The lease then holds no connection, as when the file
+    won't open, so the pass goes on and its projects convert cacheless."""
+    from claude_code_log import cache as cache_module
+    from claude_code_log.migrations.runner import SQLiteTooOldError
+
+    process_projects_hierarchy(projects, silent=True, jobs=1)
+    db_path = get_cache_db_path(projects)
+    cache_module.forget_cache_schema(db_path)
+
+    def no_json1(_path: Path) -> None:
+        raise SQLiteTooOldError("no JSON1")
+
+    monkeypatch.setattr(cache_module, "run_migrations", no_json1)
+    with cache_module.connection_lease(db_path):
+        assert cache_module._thread_leases() == {}
+
+
 def test_clear_cache_takes_the_wal_sidecars_and_waits_for_a_pass(
     projects: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

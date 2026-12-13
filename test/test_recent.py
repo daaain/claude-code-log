@@ -1250,7 +1250,7 @@ def test_a_memo_does_not_outlive_its_cache(
                 leftover.unlink()
         # Deleted here rather than by another process's --clear-cache, so
         # forget that this process already migrated the file.
-        cache_module._migrated_db_paths.discard(str(db_path))
+        cache_module.forget_cache_schema(db_path)
         # Serial, so both rebuilds number the rows alike.
         process_projects_hierarchy(projects, silent=True, jobs=1)
         return [

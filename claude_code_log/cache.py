@@ -43,6 +43,7 @@ from .cache_images import (
 from .factories import create_transcript_entry
 from .migrations.runner import (
     WAL_SIZE_LIMIT_BYTES,
+    SQLiteTooOldError,
     apply_write_pragmas,
     cache_busy_timeout,
     run_migrations,
@@ -1119,7 +1120,10 @@ def connection_lease(
             configure=functools.partial(_configure_connection, read_only=read_only),
             migrate=True,
         )
-    except sqlite3.DatabaseError:
+    except (sqlite3.DatabaseError, SQLiteTooOldError):
+        # No lease; the pass's own cache opens then fail the same way and
+        # each project converts without a cache. An SQLite lacking JSON1
+        # passes the CLI's version check and only fails at the migrations.
         yield
         return
     leases[key] = conn
