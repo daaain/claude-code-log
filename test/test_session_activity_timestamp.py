@@ -302,10 +302,11 @@ def test_a_project_without_conversation_follows_its_newest_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incremental: str
 ) -> None:
     """A project whose sessions hold no conversation at all (only, say,
-    slash commands) has its newest entry as its last activity. A new
-    entry moves it on, through the incremental refresh as through a full
-    one, which sees only the files that changed and so asks the cache
-    whether the project has activity anywhere else."""
+    slash commands) has its newest entry as its last activity, so a new
+    entry moves it on. Then a conversation imported from before that
+    becomes its last activity, though it is older. The incremental
+    refresh cannot tell a fallback time from an activity time, so for
+    such a project it declines to the full one."""
     from claude_code_log import converter
 
     monkeypatch.setenv("CLAUDE_CODE_LOG_INCREMENTAL_CACHE", incremental)
@@ -336,9 +337,19 @@ def test_a_project_without_conversation_follows_its_newest_entry(
     later = _system("sess-cmd-0-t", "sess-cmd-0-s", DAY_3, "local_command", "/model")
     _write(project / "sess-cmd-0.jsonl", [{**later, "sessionId": "sess-cmd-0"}])
     _pass(projects_dir)
-
-    assert refreshed == ([True] if incremental == "1" else [])
     assert _rows(db_path)[1]["-commands-only"].startswith("2026-12-13T16:25")
+
+    # A conversation from 11 December, imported after.
+    _write(
+        project / f"{_SID}.jsonl",
+        [
+            _user("u1", None, "2026-12-11T10:00:00.000Z", "Fix the build"),
+            _assistant("a1", "u1", "2026-12-11T10:01:00.000Z"),
+        ],
+    )
+    _pass(projects_dir)
+    assert _rows(db_path)[1]["-commands-only"].startswith("2026-12-11T10:01")
+    assert refreshed == ([False, False] if incremental == "1" else [])
 
 
 # ---- migration 020: rows cached under the old rule ----

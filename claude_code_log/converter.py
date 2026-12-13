@@ -4669,6 +4669,13 @@ def _incremental_cache_refresh(
     cached_project = cache_manager.get_cached_project_data()
     if cached_project is None or cached_project.total_message_count <= 0:
         return False
+    # A project without conversation has its newest entry as its last
+    # activity (compute_project_aggregates), and whether the cached
+    # latest_timestamp is that fallback or real activity decides how new
+    # entries move it. Only such a project leaves it in doubt, and it is
+    # small: the full path settles it.
+    if not cache_manager.has_activity_entries():
+        return False
 
     # Deleted source files mean archival semantics — full path's job.
     on_disk_names = {f.name for f in session_jsonl_files}
@@ -4994,30 +5001,17 @@ def _incremental_cache_refresh(
         # Every new timestamp is in a modified file, and modified files
         # are all in the closure, so partial_entries covers the
         # extension candidates — attachments included. The latest is last
-        # activity (compute_project_aggregates): only an activity entry
-        # extends it, and the newest entry stands in only for a project
-        # that has none. The closure can't tell that alone, so when it
-        # holds no activity but a newer entry, the cache is asked.
+        # activity (compute_project_aggregates), and a project here has
+        # some (the decline above), so only an activity entry extends it.
         earliest = cached_project.earliest_timestamp
         latest = cached_project.latest_timestamp
-        latest_activity = latest_any = ""
         for e in partial_entries:
             ts = getattr(e, "timestamp", "")
             if ts:
                 if not earliest or ts < earliest:
                     earliest = ts
-                if ts > latest_any:
-                    latest_any = ts
-                if is_activity_entry(e) and ts > latest_activity:
-                    latest_activity = ts
-        if latest_activity > latest:
-            latest = latest_activity
-        elif not latest or (
-            not latest_activity
-            and latest_any > latest
-            and not cache_manager.has_activity_entries()
-        ):
-            latest = latest_any
+                if is_activity_entry(e) and ts > latest:
+                    latest = ts
 
         cache_manager.update_session_cache(p_rows)
         try:

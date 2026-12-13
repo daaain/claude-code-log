@@ -3560,10 +3560,13 @@ class CacheManager:
     def has_activity_entries(self) -> bool:
         """Whether any cached entry of this project is a user, assistant or
         queue-operation entry (``utils.ACTIVITY_ENTRY_TYPES``): the
-        incremental refresh's test for a project whose last activity has to
-        fall back to its newest entry. Scans only this project's rows (its
-        ``project_id`` index) and stops at the first match, so it is
-        instant for any project with conversation in it."""
+        incremental refresh's test for a project whose last activity falls
+        back to its newest entry, which it leaves to the full refresh. Scans
+        only this project's rows (its ``project_id`` index) and stops at the
+        first match, so it is instant for any project with conversation in
+        it. By type alone: a compaction's summary counts, which
+        ``utils.is_activity_entry`` excludes, but a summary never comes
+        without the conversation it summarises."""
         if self._project_id is None:
             return False
         from .utils import ACTIVITY_ENTRY_TYPES
