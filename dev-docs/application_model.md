@@ -1337,7 +1337,12 @@ conservative instead of failing a conversion.
 **On by default** at the CPU count, settled by the 16-core measurement
 below. `$CLAUDE_CODE_LOG_RENDER_JOBS` overrides: `1` or `off` disables it,
 `auto` is the default, an integer pins a count — see
-`render_pool.resolve_render_jobs`. `--jobs` never enables or disables it;
+`render_pool.resolve_render_jobs`. The `watch` command uses it only for
+the conversion before its loop; each tick passes `jobs=1` /
+`render_jobs=1` and renders inline, because a tick
+re-renders a session file or two and cold workers would spend several
+times its CPU to save a fraction of a second, all day, on battery.
+`--jobs` never enables or disables it;
 it only caps it, so the two pool levels together can't oversubscribe. An
 explicit `convert_jsonl_to(render_jobs=N)` overrides the environment; the
 default `None` consults it. `render_dispatch.build_render_pool` declines regardless for
@@ -2606,8 +2611,10 @@ recent-play`.
 `cli.watch` calls `recent.write_recent_data` after each
 single-project tick (default layout only: no `--output`, and the watched
 project inside the projects directory), since that path never rewrites
-the index; `watch --all-projects` gets the page from the hierarchy run.
-The loop keeps one `recent.RecentMemo` for its life. A session's
+the index; `watch --all-projects` gets the page from the hierarchy run,
+handing it the same memo (`process_projects_hierarchy(recent_memo=…)`,
+left unused under a date window, whose summaries hold only the window's
+part). The loop keeps one `recent.RecentMemo` for its life. A session's
 `SessionSummary` (`read_session`: every turn, its background work, the
 rendered last prompt and message) is a function of its entries alone, so
 the memo keeps it keyed on a fingerprint of exactly the cached rows

@@ -1233,6 +1233,51 @@ def test_a_memo_reuses_unchanged_sessions(
     assert grown["sessions"][0]["turnCount"] == 2
 
 
+def test_a_hierarchy_pass_reuses_a_memo(
+    two_sessions: tuple[Path, _Session, _Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`watch --all-projects` hands its memo to every pass, so a pass
+    re-reads only the recent sessions that changed, and writes the data
+    file a pass without one writes. Under a date window the summaries
+    depend on the window, so the memo is left alone."""
+    projects, _first, second = two_sessions
+    real = recent_module.build_recent_payload
+
+    def at_now(projects_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        kwargs.setdefault("now", NOW)
+        return real(projects_dir, **kwargs)
+
+    monkeypatch.setattr(recent_module, "build_recent_payload", at_now)
+    process_projects_hierarchy(projects, silent=True)
+    without_memo = _data_payload(projects / RECENT_DATA)
+
+    loaded = _count_loads(monkeypatch)
+    memo = RecentMemo()
+    process_projects_hierarchy(projects, silent=True, recent_memo=memo)
+    assert sorted(loaded) == ["aaaa1111-first", "bbbb2222-second"]
+    assert _data_payload(projects / RECENT_DATA) == without_memo
+
+    loaded.clear()
+    process_projects_hierarchy(projects, silent=True, recent_memo=memo)
+    assert loaded == []
+    assert _data_payload(projects / RECENT_DATA) == without_memo
+
+    second.prompt(5, "And another thing.")
+    second.reply(4, "Done too.")
+    second.write(projects / "-home-u-code-other" / f"{second.session_id}.jsonl")
+    loaded.clear()
+    process_projects_hierarchy(projects, silent=True, recent_memo=memo)
+    assert loaded == ["bbbb2222-second"]
+
+    kept = len(memo)
+    loaded.clear()
+    process_projects_hierarchy(
+        projects, silent=True, recent_memo=memo, from_date="2026-10-01", force=True
+    )
+    assert sorted(loaded) == ["aaaa1111-first", "bbbb2222-second"]
+    assert len(memo) == kept
+
+
 def test_a_memoised_summary_still_follows_the_clock(
     two_sessions: tuple[Path, _Session, _Session],
 ) -> None:

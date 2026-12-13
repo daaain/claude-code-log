@@ -159,6 +159,52 @@ class TestWatchCommand:
         assert isinstance(memos[0], recent_mod.RecentMemo)
         assert all(m is memos[0] for m in memos)
 
+    @pytest.mark.parametrize("all_projects", [False, True], ids=["project", "archive"])
+    def test_only_the_catch_up_fans_out(
+        self, tmp_path: Path, monkeypatch, all_projects: bool
+    ) -> None:
+        """The conversion before the loop may have a lot to catch up on, and
+        keeps the worker processes; a tick renders inline, since spawning
+        workers to re-render a session file or two costs more CPU than it
+        saves wall time. Either way one recent-sessions memo serves the
+        whole watch."""
+        projects = tmp_path / "projects"
+        proj = projects / "-tmp-demo"
+        proj.mkdir(parents=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        (proj / f"{sid}.jsonl").write_text(_entry("u0", "hello", sid), encoding="utf-8")
+
+        import claude_code_log.cli as cli_mod
+        import claude_code_log.watch as watch_mod
+
+        calls: list[dict[str, object]] = []
+
+        def spy(*_args: object, **kwargs: object) -> Path:
+            calls.append(kwargs)
+            return proj
+
+        def run_twice(engine, stop=None):
+            engine.on_change(set())
+            engine.on_change(set())
+
+        if all_projects:
+            monkeypatch.setattr(cli_mod, "process_projects_hierarchy", spy)
+            jobs, args = "jobs", [str(projects), "--all-projects"]
+        else:
+            monkeypatch.setattr(cli_mod, "convert_jsonl_to", spy)
+            jobs, args = "render_jobs", [str(proj)]
+        monkeypatch.setattr(watch_mod.WatchEngine, "run", run_twice)
+        result = CliRunner().invoke(
+            main, ["watch", *args, "--projects-dir", str(projects)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert [call.get(jobs) for call in calls] == [None, 1, 1]
+        if all_projects:
+            memos = [call["recent_memo"] for call in calls]
+            assert memos[0] is not None
+            assert all(m is memos[0] for m in memos)
+
     @pytest.mark.parametrize(("combined", "pages"), [("yes", True), ("only", False)])
     def test_the_refresh_links_rows_only_to_pages_it_writes(
         self, tmp_path: Path, monkeypatch, combined: str, pages: bool

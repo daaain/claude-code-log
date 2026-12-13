@@ -394,8 +394,9 @@ parallel worker processes, on by default at the CPU count. Set
 pin a worker count. It earns its keep on the runs that matter — an
 incremental run over a real archive measured 93.2s → 34.6s on 16 cores —
 at the cost of more total CPU, since each worker starts with a cold memo
-cache. Workers are *fed*, not self-loading: each unit crosses the process
-boundary carrying its own entry slice and (for session files) its slice
+cache. `watch` therefore fans out only for its first conversion; its
+ticks render inline. Workers are *fed*, not self-loading: each unit
+crosses the process boundary carrying its own entry slice and (for session files) its slice
 of the fragment store, so workers verify-and-reuse formatted fragments
 instead of re-formatting, and no worker loads the project's transcript.
 Small projects are excluded outright, and the worker count is capped

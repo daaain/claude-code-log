@@ -156,6 +156,12 @@ ten minutes. A new session, or one you come back to after a while, can
 take those few seconds longer to appear; after its first change it is
 checked on every poll again.
 
+Only the conversion the watch runs when it starts, which may have a lot
+to catch up on, spreads over several processes
+(`CLAUDE_CODE_LOG_RENDER_JOBS`). Every later one renders in the watch's
+own process: it has a session file or two to redo, and starting workers
+for that would cost more CPU than it saves time.
+
 A `serve --watch` or `watch --all-projects` tick and a plain
 `claude-code-log` run over the same archive take turns rather than
 racing for the cache: whichever starts second waits for the first to

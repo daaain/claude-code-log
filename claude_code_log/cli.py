@@ -2897,8 +2897,15 @@ def watch(
         except Exception as exc:
             click.echo(f"  recent sessions not refreshed: {exc!r}", err=True)
 
-    def convert(_changed: set[Path]) -> None:
+    def convert(_changed: set[Path], *, catch_up: bool = False) -> None:
+        """Convert what is stale. Only the ``catch_up`` before the loop,
+        which may find a lot to do, fans out over worker processes; a tick
+        renders inline. A tick's work is a session file or two, and the
+        workers each start cold (import, empty memo caches), so fanning it
+        out spends several times the CPU to save a fraction of a second:
+        on battery, the wrong trade for a loop that runs all day."""
         started = time.monotonic()
+        jobs = None if catch_up else 1
         if all_projects:
             process_projects_hierarchy(
                 root,
@@ -2909,6 +2916,8 @@ def watch(
                 generate_individual_sessions=individual,
                 theme=resolved_theme,
                 show_temp_projects=show_temp_projects,
+                jobs=jobs,
+                recent_memo=recent_memo,
             )
         else:
             convert_jsonl_to(
@@ -2923,6 +2932,7 @@ def watch(
                 generate_individual_sessions=individual,
                 entry_store=store,
                 theme=resolved_theme,
+                render_jobs=jobs,
             )
             refresh_recent()
         click.echo(
@@ -2956,7 +2966,7 @@ def watch(
     # where the loop should carry on; this one is fatal, and gets the
     # same one-line diagnosis `convert` gives rather than a traceback.
     try:
-        convert(set())
+        convert(set(), catch_up=True)
     except Exception as e:
         if debug:
             traceback.print_exc()
