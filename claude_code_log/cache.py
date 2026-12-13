@@ -840,12 +840,15 @@ def discard_database_files(db_path: Path) -> bool:
 # re-pays the migration check: a connection plus version-table and
 # migration-directory reads, ~2ms each (issue #12).
 #
-# Keyed on the file, not just the path, and checked on every read-write
-# open (`_open_connection`), not only by CacheManager: a long-running
-# process (`watch`, `serve --watch`) can outlive its cache file, deleted by
-# another process's --clear-cache, and the next pass's connection lease
-# would recreate it empty before any manager looked. Keyed on the path
-# alone, the memo then vouched for a file with no tables.
+# A long-running process (`watch`, `serve --watch`) can outlive its cache
+# file, deleted by another process's --clear-cache. Its next pass used to
+# open the connection lease with a plain read-write connect, which
+# recreated the file empty before any manager looked, and the memo then
+# vouched for a file with no tables. So no connection but the migration
+# runner's ever creates the file (`connect_existing_cache`), the lease and
+# CacheManager check the memo before they open (`_open_connection(...,
+# migrate=True)`), and the memo is keyed on the file's identity as well
+# as its path.
 _migrated_db_paths: Dict[str, Tuple[int, int]] = {}
 
 
@@ -855,6 +858,22 @@ def _file_identity(db_path: Path) -> Optional[Tuple[int, int]]:
     except OSError:
         return None
     return (st.st_dev, st.st_ino)
+
+
+def connect_existing_cache(db_path: Path) -> sqlite3.Connection:
+    """A read-write connection to ``db_path``, which must exist.
+
+    ``mode=rw``: a plain connect creates a missing file, empty, and only
+    the migration runner may create the cache (see `_migrated_db_paths`).
+    Raises ``sqlite3.OperationalError`` when the file is missing. as_uri()
+    percent-encodes the (absolute) path, so URI mode is safe for paths with
+    spaces or query-ish characters.
+    """
+    return sqlite3.connect(
+        db_path.resolve().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=cache_busy_timeout(),
+    )
 
 
 def ensure_cache_schema(db_path: Path) -> None:
@@ -994,6 +1013,7 @@ def _open_connection(
     *,
     read_only: bool,
     configure: Callable[[sqlite3.Connection], None],
+    migrate: bool = False,
 ) -> sqlite3.Connection:
     """Open a connection and run ``configure`` on it, closing it if that fails.
 
@@ -1003,6 +1023,13 @@ def _open_connection(
     careful to avoid (Windows WinError 32). ``configure`` is a parameter
     rather than a fixed call so an instance can route through its own
     (patchable) ``_configure_connection`` hook.
+
+    A read-write open never creates the database. With ``migrate`` (the
+    connection lease, CacheManager) it first makes sure the file exists
+    with its schema (`ensure_cache_schema`); without (the best-effort WAL
+    and compaction helpers) a missing file is an ``sqlite3.Error`` like any
+    other, and no migration runs, so they keep working where the cache
+    can't (an SQLite too old for it, under ``serve --no-convert``).
     """
     if read_only:
         # as_uri() percent-encodes the (absolute) path, so URI mode is
@@ -1012,11 +1039,17 @@ def _open_connection(
             uri=True,
             timeout=cache_busy_timeout(),
         )
-    else:
-        # A read-write connect creates a missing file: make sure whatever
-        # is at the path has its schema first (see `_migrated_db_paths`).
+    elif migrate:
         ensure_cache_schema(db_path)
-        conn = sqlite3.connect(db_path, timeout=cache_busy_timeout())
+        try:
+            conn = connect_existing_cache(db_path)
+        except sqlite3.OperationalError:
+            # Deleted between the check and the open: build it again.
+            forget_cache_schema(db_path)
+            ensure_cache_schema(db_path)
+            conn = connect_existing_cache(db_path)
+    else:
+        conn = connect_existing_cache(db_path)
     try:
         configure(conn)
     except BaseException:
@@ -1084,6 +1117,7 @@ def connection_lease(
             db_path,
             read_only=read_only,
             configure=functools.partial(_configure_connection, read_only=read_only),
+            migrate=True,
         )
     except sqlite3.DatabaseError:
         yield
@@ -1580,6 +1614,7 @@ class CacheManager:
             self.db_path,
             read_only=self._read_only,
             configure=self._configure_connection,
+            migrate=True,
         )
 
     def _leased_connection(self) -> Optional[sqlite3.Connection]:
@@ -4798,7 +4833,7 @@ def get_all_cached_projects(
     result: List[tuple[str, bool]] = []
 
     try:
-        conn = sqlite3.connect(actual_db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(actual_db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -4846,7 +4881,7 @@ def find_session_in_cache(
         return []
 
     try:
-        conn = sqlite3.connect(actual_db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(actual_db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(

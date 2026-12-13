@@ -9,14 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from claude_code_log.cache import compact_cache, ensure_cache_schema
+from claude_code_log.cache import compact_cache
 
 
 def _sparse_db(path: Path, rows: int = 400, keep: int = 40) -> None:
-    # A cache first, as every database compact_cache meets is: a read-write
-    # open migrates a file this process hasn't, which would fill the free
-    # pages under test with the schema's tables.
-    ensure_cache_schema(path)
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)")

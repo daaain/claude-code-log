@@ -671,15 +671,18 @@ class TestConnectionCensus:
     # otherwise license any number.
     EXPECTED: ClassVar[dict[tuple[str, str], tuple[int, str]]] = {
         ("cache.py", "_open_connection"): (
-            2,
-            "read-only and read-write arms; both run `configure`, "
+            1,
+            "the read-only arm (the read-write one goes through "
+            "connect_existing_cache); both run `configure`, "
             "i.e. _configure_connection",
         ),
-        ("cache.py", "get_all_cached_projects"): (
+        ("cache.py", "connect_existing_cache"): (
             1,
-            "read-only: one SELECT, then close",
+            "the cache's one read-write connect (mode=rw: never creates the "
+            "file); every caller configures it: _open_connection runs "
+            "`configure`, _build_search_index applies apply_write_pragmas, "
+            "get_all_cached_projects and find_session_in_cache only SELECT",
         ),
-        ("cache.py", "find_session_in_cache"): (1, "read-only: one SELECT, then close"),
         ("migrations/runner.py", "run_migrations"): (
             1,
             "applies apply_write_pragmas",
@@ -693,7 +696,6 @@ class TestConnectionCensus:
             "in-memory JSON1 capability probe, not the cache: connects to "
             ":memory: before the migrations run",
         ),
-        ("cli.py", "_build_search_index"): (1, "applies apply_write_pragmas"),
         ("search.py", "fts5_available"): (
             1,
             "in-memory FTS5 capability probe, not the cache; connects to "

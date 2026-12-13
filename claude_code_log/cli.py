@@ -48,7 +48,6 @@ from .cache import (
 from .migrations.runner import (
     SQLiteTooOldError,
     apply_write_pragmas,
-    cache_busy_timeout,
     check_sqlite_version,
 )
 from .models import RenderingDepth
@@ -742,7 +741,13 @@ def _clear_caches(input_path: Path, all_projects: bool) -> None:
             from .pass_lock import pass_lock
 
             cache_db = get_cache_db_path(input_path)
-            if cache_db.exists():
+            # The sidecars alone too: a delete that left one behind (still
+            # held open, on Windows) is finished on the next clear.
+            leftovers = [
+                cache_db.with_name(cache_db.name + suffix)
+                for suffix in ("", "-wal", "-shm")
+            ]
+            if any(path.exists() for path in leftovers):
                 with pass_lock(cache_db, announce=click.echo):
                     if cache_module.discard_database_files(cache_db):
                         click.echo(f"  Deleted SQLite cache database: {cache_db}")
@@ -2667,7 +2672,10 @@ def _build_search_index(
     # The same busy timeout as every other cache connection: this one
     # writes, and at SQLite's default 5 s it gave up on a lock the
     # converter's connections would have waited out (issue #332).
-    conn = sqlite3.connect(db_path, timeout=cache_busy_timeout())
+    # mode=rw: never create the cache here (cache.connect_existing_cache).
+    from .cache import connect_existing_cache
+
+    conn = connect_existing_cache(db_path)
     try:
         # Readability first, capability second. `fts5_available` now probes an
         # in-memory database, so it answers the build question even when this

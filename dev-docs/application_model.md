@@ -644,14 +644,18 @@ A `mode=ro` reader applies neither — it cannot switch journal modes and
 needs neither pragma. The runner's connection is outside the lifecycle
 described below and adds nothing to it: `_migrated_db_paths` memoises
 the migration check, so it opens once per process and database rather
-than per call. The memo is keyed on the file's identity (device, inode)
-and consulted on every read-write open (`ensure_cache_schema`, from
-`_open_connection`), not only by `CacheManager`: a `watch` or
-`serve --watch` can outlive its cache file, deleted by another process's
-`--clear-cache`, and its next pass's connection lease would otherwise
-recreate the file empty and then trust it. `--clear-cache` itself deletes
-the database with its `-wal`/`-shm` (`discard_database_files`) under the
-pass lock. By default `_get_connection()` opens and closes a
+than per call. Only the runner creates the database: every other
+read-write connect is `mode=rw` (`connect_existing_cache`), and the
+connection lease and `CacheManager` open with `migrate=True`, which checks
+the memo (`ensure_cache_schema`, keyed on the file's identity as well as
+its path) and retries once if the file vanishes before the open. A
+`watch` or `serve --watch` can outlive its cache file, deleted by another
+process's `--clear-cache`; a plain connect in its next pass's lease used
+to recreate the file empty, which the memo then vouched for. The WAL and
+compaction helpers open without migrating, so they stay best-effort where
+the cache can't run (an SQLite too old, under `serve --no-convert`).
+`--clear-cache` deletes the database with its `-wal`/`-shm`
+(`discard_database_files`) under the pass lock. By default `_get_connection()` opens and closes a
 connection per call, so no file handle lingers to block temp-dir cleanup
 on Windows. A build issues ~190 such opens, which dominates cache-build
 cost, so the converter wraps its hotspots (`ensure_fresh_cache`, the

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -48,8 +49,15 @@ def _transcript(project: Path) -> None:
 
 
 def _session_ids(db_path: Path) -> list[str]:
-    with sqlite3.connect(db_path) as conn:
+    # closing(): `with connect()` only ends the transaction, and Windows
+    # won't delete a file an unclosed connection still holds.
+    with closing(sqlite3.connect(db_path)) as conn:
         return [row[0] for row in conn.execute("SELECT session_id FROM sessions")]
+
+
+def _tables(db_path: Path) -> set[str]:
+    with closing(sqlite3.connect(db_path)) as conn:
+        return {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
 
 
 def _delete_cache(db_path: Path) -> None:
@@ -78,20 +86,64 @@ def test_a_pass_after_the_cache_was_deleted_rebuilds_it(projects: Path) -> None:
     assert _session_ids(db_path) == [SID]
 
 
-def test_a_cache_replaced_by_an_empty_file_is_migrated_on_open(projects: Path) -> None:
-    """Whatever creates the file, the next read-write open migrates it."""
-    from claude_code_log.cache import connection_lease
+def test_only_a_migrating_open_creates_the_cache(projects: Path) -> None:
+    """The connection lease migrates a missing cache before opening it; a
+    best-effort helper's open fails instead of creating an empty file."""
+    from claude_code_log.cache import connection_lease, connect_existing_cache
 
     process_projects_hierarchy(projects, silent=True, jobs=1)
     db_path = get_cache_db_path(projects)
     _delete_cache(db_path)
-    sqlite3.connect(db_path).close()  # an empty database at the path
+
+    with pytest.raises(sqlite3.OperationalError):
+        connect_existing_cache(db_path)
+    assert not db_path.exists()
 
     with connection_lease(db_path):
         pass
-    with sqlite3.connect(db_path) as conn:
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    assert {"projects", "sessions", "messages"} <= tables
+    assert {"projects", "sessions", "messages"} <= _tables(db_path)
+
+
+def test_a_cache_deleted_between_the_check_and_the_open_is_rebuilt(
+    projects: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_code_log import cache as cache_module
+
+    process_projects_hierarchy(projects, silent=True, jobs=1)
+    db_path = get_cache_db_path(projects)
+    real_ensure = cache_module.ensure_cache_schema
+    calls: list[int] = []
+
+    def ensure_then_lose_it(path: Path) -> None:
+        real_ensure(path)
+        calls.append(1)
+        if len(calls) == 1:
+            _delete_cache(path)
+
+    monkeypatch.setattr(cache_module, "ensure_cache_schema", ensure_then_lose_it)
+    with cache_module.connection_lease(db_path):
+        pass
+    assert len(calls) == 2
+    assert {"projects", "sessions", "messages"} <= _tables(db_path)
+
+
+def test_wal_maintenance_never_runs_the_migrations(
+    projects: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`serve --no-convert` runs on an SQLite too old for the cache, where
+    the migrations raise; the best-effort checkpoint must not reach them."""
+    from claude_code_log import cache as cache_module
+
+    process_projects_hierarchy(projects, silent=True, jobs=1)
+    db_path = get_cache_db_path(projects)
+    cache_module.forget_cache_schema(db_path)
+
+    def too_old(_path: Path) -> None:
+        raise RuntimeError("SQLite too old")
+
+    monkeypatch.setattr(cache_module, "run_migrations", too_old)
+    cache_module.checkpoint_wal(db_path)
+    cache_module.trim_oversized_wal(db_path)
 
 
 def test_clear_cache_takes_the_wal_sidecars_and_waits_for_a_pass(
