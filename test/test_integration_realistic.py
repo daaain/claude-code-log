@@ -195,6 +195,57 @@ def projects_with_cache(real_projects_path: Path) -> Generator[Path, None, None]
         yield temp_projects
 
 
+_STALE = b"stale output of an earlier run"
+_STALE_PROJECT = "-Users-dain-workspace-JSSoundRecorder"
+
+
+class TestCopiesHoldNoEarlierOutput:
+    """The copy fixtures hand a test a tree holding nothing an earlier run wrote.
+
+    The source tree can hold such output: its generated files are
+    gitignored, so a run pointed at it in place leaves them behind
+    unnoticed. A stale top-level ``index.html`` copied along made every
+    date-filtered test refuse its destination.
+    """
+
+    @pytest.fixture
+    def real_projects_path(self, tmp_path_factory: pytest.TempPathFactory) -> Path:
+        """One real project, with a run's output planted around it."""
+        source = tmp_path_factory.mktemp("stale-source") / "projects"
+        project = source / _STALE_PROJECT
+        shutil.copytree(REAL_PROJECTS_DIR / _STALE_PROJECT, project)
+        for name in (
+            "index.html",
+            "search.html",
+            "recent.html",
+            "recent-data.js",
+            "claude-code-log-cache.db",
+            "claude-code-log-cache.db-wal",
+            "claude-code-log-cache.db-shm",
+            "assets/vendor.js",
+        ):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(_STALE)
+        for name in ("combined_transcripts.html", "cache/x.json", "images/x.png"):
+            (project / name).parent.mkdir(parents=True, exist_ok=True)
+            (project / name).write_bytes(_STALE)
+        return source
+
+    @staticmethod
+    def _stale_files(root: Path) -> list[str]:
+        return sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and p.read_bytes() == _STALE
+        )
+
+    def test_temp_projects_copy(self, temp_projects_copy: Path) -> None:
+        assert self._stale_files(temp_projects_copy) == []
+
+    def test_projects_with_cache(self, projects_with_cache: Path) -> None:
+        assert self._stale_files(projects_with_cache) == []
+
+
 @pytest.mark.integration
 class TestProjectHierarchyProcessing:
     """Test processing multiple projects hierarchy."""
