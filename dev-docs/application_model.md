@@ -2383,7 +2383,13 @@ then loads each listed
 session's entries from the cache (`CacheManager.load_session_entries`,
 read-only) and summarises them in `summarise_session`. No schema change:
 everything is derived from rows the cache already holds, so archived
-sessions work too. A turn runs from a prompt you typed (`_user_text`
+sessions work too. A session's `last_timestamp` is its last activity:
+its newest user, assistant or queue-operation entry
+(`utils.ACTIVITY_ENTRY_TYPES`; its newest entry if it has none), as is a
+project's `latest_timestamp`. Entries that only report on a session — a
+turn's duration, an away summary, the notice Claude Code appends to every
+running session when a plugin is installed — don't move it up the list
+(migration 020 corrected rows cached before). A turn runs from a prompt you typed (`_user_text`
 excludes tool results, meta entries and injected bodies such as task
 notifications and command output) to the last entry before the next
 one; a compaction's summary (`COMPACTED_SUMMARY_PREFIX`) is skipped

@@ -1205,6 +1205,21 @@ def get_warmup_session_ids(messages: list[TranscriptEntry]) -> set[str]:
     return warmup_sessions
 
 
+ACTIVITY_ENTRY_TYPES = frozenset({"user", "assistant", "queue-operation"})
+"""Entry types whose timestamp means a session was in use.
+
+A session's last activity (``SessionCacheData.last_timestamp``, which
+orders recents) and a project's (``latest_timestamp``, its card's "last
+interaction") are the newest timestamp among these; a session without
+any falls back to its newest entry. Every other entry reports on a
+session rather than continuing it: turn durations, hook and away
+summaries, PR links, and notices Claude Code appends to every running
+session at once, such as a plugin being installed. Counting those made
+sessions untouched for days jump to the top of recents. The renderer's
+session navigation (``_collect_session_info``) counts the same types.
+"""
+
+
 def coalesce_trunk_session_id(
     message: TranscriptEntry, warmup_session_ids: set[str]
 ) -> str:
