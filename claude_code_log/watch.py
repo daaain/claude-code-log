@@ -18,6 +18,17 @@ filesystems, and at watch scope (one project, a few dozen files) a scan
 is one `scandir` per directory. The latency floor that matters is the
 conversion's, not the detector's.
 
+Polling runs at two speeds, because the whole archive is a different
+matter: `watch --all-projects` and `serve --watch` walk ~2,000
+directories, ~0.1 s a walk, which at four polls a second kept ~40% of a
+core busy while nothing happened. So a full walk runs only as often as
+its own cost allows (`FULL_SCAN_BUDGET` of a core, at least every
+`MAX_FULL_SCAN_INTERVAL`), and the polls between walks re-stat just the
+files that changed in the last `HOT_FOR`: the sessions in use. A small
+tree walks in about a millisecond, so it is still walked on every poll.
+What waits for a walk is a file nothing has written lately: a new
+session or sub-agent file, or a session waking after a quiet spell.
+
 Testability comes from injecting the clock and from splitting "poll"
 (`tick`) from "wait" (`run`). Unit tests call `tick()` by hand against a
 fake clock and never sleep; a watcher tested with real timing is a
@@ -34,9 +45,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-# One poll every quarter second. Below the debounce quiet period, so the
-# debounce (not the poll rate) decides latency.
-DEFAULT_POLL_INTERVAL = 0.25
+# One poll every half second. Longer than the debounce quiet period, so
+# the poll rate decides latency: a change surfaces 0.5-1 s after it lands.
+# Between full walks a poll stats only the hot files, so it costs next to
+# nothing; the interval is about wake-ups, which cost battery on their own.
+DEFAULT_POLL_INTERVAL = 0.5
+
+# A full walk runs as often as keeps it within this share of one core: a
+# walk taking 0.1 s runs every 5 s, one taking a millisecond on every poll.
+FULL_SCAN_BUDGET = 0.02
+
+# ...but at least this often, however long it takes, so that a new session
+# in a huge archive is never left unseen for minutes.
+MAX_FULL_SCAN_INTERVAL = 30.0
+
+# A file that changed within this long is polled between walks. Long enough
+# to cover a user reading a reply before typing the next prompt; the hot set
+# stays the sessions in use, a few dozen stats at most.
+HOT_FOR = 600.0
 
 # Claude Code appends several entries per turn, each landing within a
 # second or so of the last. Without a quiet period every one of them
@@ -58,6 +84,13 @@ WATCHED_GLOBS = ("**/*.jsonl", "**/agent-*.meta.json")
 # atomic writes leave a `.name.pid.tmp` file there for an instant. Seeing
 # our own output as a change would make the loop feed itself forever.
 IGNORED_PREFIXES = (".",)
+
+# Directories that never hold a watched file, so the walk does not list
+# them: Claude Code's own `tool-results` (large tool outputs) and `memory`
+# (auto-memory notes), and this tool's `assets` and `images` output. On a
+# real archive they were 600 of the 2,000 directories each walk listed.
+# Matched by name below a root, never the root itself.
+PRUNED_DIRS = frozenset({"tool-results", "memory", "assets", "images"})
 
 
 FileStamp = tuple[int, int]
@@ -104,7 +137,8 @@ def scan(roots: Iterable[Path]) -> dict[Path, FileStamp]:
                 for entry in entries:
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            pending.append(entry.path)
+                            if entry.name not in PRUNED_DIRS:
+                                pending.append(entry.path)
                             continue
                         if not _is_watched_name(entry.name):
                             continue
@@ -126,6 +160,7 @@ class WatchStats:
     """Counters worth surfacing when someone asks why nothing happened."""
 
     polls: int = 0
+    walks: int = 0  # polls that walked the whole tree; the rest stat hot files
     changes_seen: int = 0
     conversions: int = 0
     errors: int = 0
@@ -168,6 +203,9 @@ class WatchEngine:
         self._on_error = on_error
         self.stats = WatchStats()
         self._stamps: dict[Path, FileStamp] = {}
+        # Hot files, each with the engine time of its last change.
+        self._hot: dict[Path, float] = {}
+        self._next_walk = 0.0
         self._pending = _Pending()
         self._primed = False
 
@@ -177,10 +215,47 @@ class WatchEngine:
         """Adopt the current tree as the baseline, without firing.
 
         Called once before the loop so an existing archive isn't reported
-        as one enormous change on the first tick.
+        as one enormous change on the first tick. Files written within
+        `HOT_FOR` start hot (by mtime, which is wall-clock time; the
+        engine's clock need not be).
         """
-        self._stamps = scan(self.roots)
+        self._stamps = self._walk()
+        now = self._clock()
+        recent_ns = (time.time() - HOT_FOR) * 1e9
+        self._hot = {
+            path: now
+            for path, (_size, mtime_ns) in self._stamps.items()
+            if mtime_ns >= recent_ns
+        }
         self._primed = True
+
+    def _walk(self) -> dict[Path, FileStamp]:
+        """Walk the whole tree, and schedule the next walk by its cost."""
+        started = self._clock()
+        stamps = scan(self.roots)
+        finished = self._clock()
+        self.stats.walks += 1
+        self._next_walk = finished + min(
+            (finished - started) / FULL_SCAN_BUDGET, MAX_FULL_SCAN_INTERVAL
+        )
+        return stamps
+
+    def _poll_hot(self) -> set[Path]:
+        """Re-stamp the hot files alone; returns those that changed."""
+        changed: set[Path] = set()
+        for path in self._hot:
+            try:
+                # Follows a symlink, as the walk's `DirEntry.stat` does.
+                st = os.stat(path)
+            except OSError:
+                if self._stamps.pop(path, None) is not None:
+                    changed.add(path)  # deleted
+                continue
+            stamp = (st.st_size, st.st_mtime_ns)
+            if self._stamps.get(path) != stamp:
+                self._stamps[path] = stamp
+                changed.add(path)
+        return changed
 
     @property
     def pending_paths(self) -> frozenset[Path]:
@@ -200,12 +275,24 @@ class WatchEngine:
         self.stats.polls += 1
         now = self._clock()
 
-        stamps = scan(self.roots)
-        changed = {
-            path for path, stamp in stamps.items() if self._stamps.get(path) != stamp
+        if now >= self._next_walk:
+            stamps = self._walk()
+            changed = {
+                path
+                for path, stamp in stamps.items()
+                if self._stamps.get(path) != stamp
+            }
+            changed |= set(self._stamps) - set(stamps)  # deletions
+            self._stamps = stamps
+        else:
+            changed = self._poll_hot()
+        for path in changed:
+            self._hot[path] = now
+        self._hot = {
+            path: at
+            for path, at in self._hot.items()
+            if now - at <= HOT_FOR and path in self._stamps
         }
-        changed |= set(self._stamps) - set(stamps)  # deletions
-        self._stamps = stamps
 
         if changed:
             self.stats.changes_seen += len(changed)

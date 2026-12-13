@@ -2776,7 +2776,11 @@ def _build_search_index(
     type=float,
     default=DEFAULT_POLL_INTERVAL,
     show_default=True,
-    help="Seconds between filesystem polls.",
+    help=(
+        "Seconds between polls of the transcripts written in the last ten "
+        "minutes. The whole tree is walked as often as its size allows: on "
+        "every poll for a project, every few seconds for a large archive."
+    ),
 )
 @click.option(
     "--quiet-period",
@@ -2965,7 +2969,8 @@ def watch(
         click.echo("\nStopping.")
     click.echo(
         f"{engine.stats.conversions} conversions, "
-        f"{engine.stats.polls} polls, {engine.stats.errors} errors."
+        f"{engine.stats.polls} polls ({engine.stats.walks} full walks), "
+        f"{engine.stats.errors} errors."
     )
 
 

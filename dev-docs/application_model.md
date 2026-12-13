@@ -1752,6 +1752,26 @@ knows precisely what is stale. Two file classes are excluded because both
 land in the watched tree and would make the loop feed itself: dot-prefixed
 atomic-write temp files, and generated output.
 
+**Two speeds.** Even as a `scandir` walk, a whole archive is ~2,000
+directories and ~0.1 s a walk (measured on a 6,700-transcript archive);
+at the old four polls a second that held ~42% of a core while nothing
+changed, ~82% of an all-projects watch's CPU against ~18% converting. So
+the walk (`_walk`) schedules its successor by its own cost, at most
+`FULL_SCAN_BUDGET` (2%) of a core and at least every
+`MAX_FULL_SCAN_INTERVAL` (30 s), and the polls in between (every
+`--interval`, 0.5 s) re-stat only the *hot* files (`_poll_hot`): those
+that changed within `HOT_FOR` (10 min), seeded at `prime` from recent
+mtimes. A project's tree walks in about a millisecond, so a one-project
+watch still walks on every poll, as do the tests, whose fake clock the
+walk does not move. What waits for a walk (~4 s on that archive) is a
+file nothing wrote lately: a new session or sub-agent file, or a session
+resumed after a quiet spell; its first change makes it hot. The walk
+also skips directories that never hold a transcript (`PRUNED_DIRS`:
+Claude Code's `tool-results` and `memory`, our `assets` and `images`),
+600 of those 2,000. It prunes by name rather than following Claude
+Code's layout because a watch root can be any tree, a Codex one
+included.
+
 Debounce is a quiet period (`--quiet-period`, 300ms) with a max-latency
 cap (`--max-latency`, 2s): a turn writes several entries in quick
 succession, so without the quiet period most of a turn is spent rendering

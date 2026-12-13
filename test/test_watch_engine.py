@@ -7,13 +7,21 @@ behind them gets slower.
 """
 
 import fnmatch
+import os
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from claude_code_log.watch import (
     DEFAULT_MAX_LATENCY,
+    DEFAULT_POLL_INTERVAL,
     DEFAULT_QUIET_PERIOD,
+    FULL_SCAN_BUDGET,
+    HOT_FOR,
+    MAX_FULL_SCAN_INTERVAL,
+    PRUNED_DIRS,
     WatchEngine,
     scan,
 )
@@ -318,6 +326,8 @@ class TestScanParity:
                 for path in root.glob(pattern):
                     if path.name.startswith(IGNORED_PREFIXES):
                         continue
+                    if PRUNED_DIRS & set(path.relative_to(root).parts[:-1]):
+                        continue
                     st = path.stat()
                     stamps[path] = (st.st_size, st.st_mtime_ns)
         return stamps
@@ -370,3 +380,159 @@ class TestScanParity:
         (b / "y.jsonl").write_text("{}\n", encoding="utf-8")
         assert set(scan([a, b])) == {a / "x.jsonl", b / "y.jsonl"}
         assert scan([a, b]) == self._glob_scan([a, b])
+
+
+class TestTwoSpeeds:
+    """Between full walks, only recently changed ("hot") files are polled.
+
+    A full walk of a large archive costs ~0.1 s (2,000 directories), and
+    at four polls a second that kept ~40% of a core busy while nothing
+    happened. So the walk runs as often as its cost allows within
+    ``FULL_SCAN_BUDGET`` of a core, and the polls between walks re-stat
+    only the hot files. A walk that takes no time (a small tree, or the
+    fake clock here, which the walk does not move) still runs on every
+    poll, as before.
+    """
+
+    @pytest.fixture
+    def slow_walk(self, monkeypatch: pytest.MonkeyPatch) -> tuple[FakeClock, list[int]]:
+        """A clock that each full walk moves by 0.1 s, and a walk counter."""
+        from claude_code_log import watch
+
+        clock = FakeClock()
+        walks: list[int] = []
+        real_scan = watch.scan
+
+        def scan_slowly(roots: Any) -> Any:
+            walks.append(1)
+            clock.advance(0.1)
+            return real_scan(roots)
+
+        monkeypatch.setattr(watch, "scan", scan_slowly)
+        return clock, walks
+
+    def test_a_hot_file_is_polled_between_walks(
+        self, project: Path, slow_walk: tuple[FakeClock, list[int]]
+    ) -> None:
+        clock, walks = slow_walk
+        engine, fired = build(project, clock)  # s1 was just written: hot
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        engine.tick()  # the walk after priming is due later than this
+        assert len(walks) == 1
+
+        append(project / "s1.jsonl")
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        engine.tick()
+        clock.settle()
+        assert engine.tick() == {project / "s1.jsonl"}
+        assert len(walks) == 1, "found without walking the tree"
+
+    def test_a_new_file_waits_for_the_next_walk(
+        self, project: Path, slow_walk: tuple[FakeClock, list[int]]
+    ) -> None:
+        clock, walks = slow_walk
+        engine, fired = build(project, clock)
+        (project / "s2.jsonl").write_text("{}\n", encoding="utf-8")
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        assert engine.tick() is None
+        assert engine.pending_paths == frozenset()
+
+        # 0.1 s per walk within a 2% budget: the next walk is 5 s on.
+        clock.advance(0.1 / FULL_SCAN_BUDGET)
+        engine.tick()
+        assert len(walks) == 2
+        assert engine.pending_paths == {project / "s2.jsonl"}
+
+    def test_a_cold_file_is_found_by_the_walk_and_then_polled(
+        self, project: Path, slow_walk: tuple[FakeClock, list[int]]
+    ) -> None:
+        clock, walks = slow_walk
+        old = project / "old.jsonl"
+        old.write_text("{}\n", encoding="utf-8")
+        a_day_ago = time.time() - 86400
+        os.utime(old, (a_day_ago, a_day_ago))
+        engine, fired = build(project, clock)
+
+        append(old)
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        engine.tick()
+        assert engine.pending_paths == frozenset(), "cold: left to the walk"
+        clock.advance(0.1 / FULL_SCAN_BUDGET)
+        engine.tick()
+        clock.settle()
+        assert engine.tick() == {old}
+
+        append(old)
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        walks_before = len(walks)
+        engine.tick()
+        assert engine.pending_paths == {old}, "now hot: polled between walks"
+        assert len(walks) == walks_before
+
+    def test_a_file_goes_cold_after_a_quiet_spell(
+        self, project: Path, slow_walk: tuple[FakeClock, list[int]]
+    ) -> None:
+        clock, walks = slow_walk
+        engine, fired = build(project, clock)
+        clock.advance(HOT_FOR + 1)
+        engine.tick()  # a walk, and s1 has been quiet for too long
+
+        append(project / "s1.jsonl")
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        engine.tick()
+        assert engine.pending_paths == frozenset()
+
+    def test_a_deleted_hot_file_is_noticed_between_walks(
+        self, project: Path, slow_walk: tuple[FakeClock, list[int]]
+    ) -> None:
+        clock, walks = slow_walk
+        engine, fired = build(project, clock)
+        (project / "s1.jsonl").unlink()
+        clock.advance(DEFAULT_POLL_INTERVAL)
+        engine.tick()
+        assert engine.pending_paths == {project / "s1.jsonl"}
+        assert len(walks) == 1
+
+    def test_the_walk_period_is_capped(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A walk so slow its budget would leave new files unseen for
+        minutes still runs every ``MAX_FULL_SCAN_INTERVAL``."""
+        from claude_code_log import watch
+
+        clock = FakeClock()
+        real_scan = watch.scan
+
+        def scan_very_slowly(roots: Any) -> Any:
+            clock.advance(2.0)  # a 100 s period at 2%
+            return real_scan(roots)
+
+        monkeypatch.setattr(watch, "scan", scan_very_slowly)
+        engine, fired = build(project, clock)
+        (project / "s2.jsonl").write_text("{}\n", encoding="utf-8")
+        clock.advance(MAX_FULL_SCAN_INTERVAL)
+        engine.tick()
+        assert engine.pending_paths == {project / "s2.jsonl"}
+
+
+class TestPruning:
+    def test_folders_that_never_hold_a_transcript_are_not_walked(
+        self, tmp_path: Path
+    ) -> None:
+        """Claude Code's ``tool-results`` and ``memory`` folders and our own
+        ``assets`` and ``images`` output hold no transcript; on a real
+        archive they were 600 of the 2,000 directories each walk listed."""
+        project = tmp_path / "p"
+        session = project / "s1"
+        (session / "subagents").mkdir(parents=True)
+        (project / "s1.jsonl").write_text("{}\n", encoding="utf-8")
+        (session / "subagents" / "agent-a.jsonl").write_text("{}\n", encoding="utf-8")
+        for pruned in ("tool-results", "memory", "assets", "images"):
+            assert pruned in PRUNED_DIRS
+            d = session / pruned if pruned != "assets" else project / pruned
+            d.mkdir()
+            (d / "x.jsonl").write_text("{}\n", encoding="utf-8")
+        assert set(scan([project])) == {
+            project / "s1.jsonl",
+            session / "subagents" / "agent-a.jsonl",
+        }

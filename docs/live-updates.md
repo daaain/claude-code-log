@@ -138,7 +138,7 @@ page notices on its next poll.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--interval` | `0.25` | Seconds between filesystem polls |
+| `--interval` | `0.5` | Seconds between polls of the transcripts written in the last ten minutes; the whole tree is walked on every poll for a project, every few seconds for a large archive |
 | `--quiet-period` | `0.3` | Wait for changes to settle before converting |
 | `--max-latency` | `2.0` | Convert anyway after this long, so a long unbroken stream still surfaces |
 | `--all-projects` | off | Watch the whole archive instead of one project |
@@ -148,6 +148,13 @@ page notices on its next poll.
 
 Raise `--quiet-period` if conversions feel too frequent on a large
 project; lower `--interval` if you want changes noticed sooner.
+
+Over a whole archive (`--all-projects`, and `serve --watch`) walking every
+directory takes a tenth of a second or so, so the watch does it only every
+few seconds and in between checks just the sessions written in the last
+ten minutes. A new session, or one you come back to after a while, can
+take those few seconds longer to appear; after its first change it is
+checked on every poll again.
 
 A `serve --watch` or `watch --all-projects` tick and a plain
 `claude-code-log` run over the same archive take turns rather than
