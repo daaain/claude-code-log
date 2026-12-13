@@ -834,13 +834,45 @@ def discard_database_files(db_path: Path) -> bool:
 
 
 # Process-level memo of cache DBs whose migrations have already been
-# checked. CacheManager is constructed per project (the TUI project
-# selector builds one per table row, on every resize), so without the
-# memo every instance re-pays the migration check: a connection plus
-# version-table and migration-directory reads, ~2ms each (issue #12).
-# The exists() guard in _init_database covers --clear-cache deleting
-# the DB file mid-process.
-_migrated_db_paths: set[str] = set()
+# checked: path -> the identity (device, inode) of the file they ran on.
+# CacheManager is constructed per project (the TUI project selector builds
+# one per table row, on every resize), so without the memo every instance
+# re-pays the migration check: a connection plus version-table and
+# migration-directory reads, ~2ms each (issue #12).
+#
+# Keyed on the file, not just the path, and checked on every read-write
+# open (`_open_connection`), not only by CacheManager: a long-running
+# process (`watch`, `serve --watch`) can outlive its cache file, deleted by
+# another process's --clear-cache, and the next pass's connection lease
+# would recreate it empty before any manager looked. Keyed on the path
+# alone, the memo then vouched for a file with no tables.
+_migrated_db_paths: Dict[str, Tuple[int, int]] = {}
+
+
+def _file_identity(db_path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def ensure_cache_schema(db_path: Path) -> None:
+    """Run the migrations on ``db_path`` unless this process already ran
+    them on this very file. Creates the database if it is missing."""
+    key = str(db_path)
+    identity = _file_identity(db_path)
+    if identity is not None and _migrated_db_paths.get(key) == identity:
+        return
+    run_migrations(db_path)
+    migrated = _file_identity(db_path)
+    if migrated is not None:
+        _migrated_db_paths[key] = migrated
+
+
+def forget_cache_schema(db_path: Path) -> None:
+    """Drop ``db_path`` from the memo, so its next open checks migrations."""
+    _migrated_db_paths.pop(str(db_path), None)
 
 
 # ========== Connection lifecycle ==========
@@ -981,6 +1013,9 @@ def _open_connection(
             timeout=cache_busy_timeout(),
         )
     else:
+        # A read-write connect creates a missing file: make sure whatever
+        # is at the path has its schema first (see `_migrated_db_paths`).
+        ensure_cache_schema(db_path)
         conn = sqlite3.connect(db_path, timeout=cache_busy_timeout())
     try:
         configure(conn)
@@ -2170,11 +2205,7 @@ class CacheManager:
 
     def _init_database(self) -> None:
         """Create schema if needed using migration runner."""
-        key = str(self.db_path)
-        if key in _migrated_db_paths and self.db_path.exists():
-            return
-        run_migrations(self.db_path)
-        _migrated_db_paths.add(key)
+        ensure_cache_schema(self.db_path)
 
     def _rebuild_corrupt_database(self, exc: sqlite3.DatabaseError) -> None:
         """Delete an unreadable cache database and build a fresh one.
@@ -2210,7 +2241,7 @@ class CacheManager:
             raise exc
         # The memo records "migrations already checked for this path", which
         # the file we just deleted is no longer evidence of.
-        _migrated_db_paths.discard(str(self.db_path))
+        forget_cache_schema(self.db_path)
         print("  Deleted it and rebuilding from scratch (this run will be slower).")
         self._init_database()
         self._ensure_project_exists()

@@ -731,14 +731,27 @@ def _clear_caches(input_path: Path, all_projects: bool) -> None:
             # Clear cache for all project directories
             click.echo("Clearing caches for all projects...")
 
-            # Delete the SQLite cache database (respects CLAUDE_CODE_LOG_CACHE_PATH env var)
+            # Delete the SQLite cache database (respects CLAUDE_CODE_LOG_CACHE_PATH
+            # env var) with its WAL sidecars: a -wal left beside the database
+            # the next run creates is a mismatched log. Under the pass lock,
+            # so a running `watch --all-projects` or `serve --watch` pass is
+            # never left writing to a file deleted from under it; between its
+            # passes it holds no connection, and its next pass migrates the
+            # new file (`cache.ensure_cache_schema`).
+            from . import cache as cache_module
+            from .pass_lock import pass_lock
+
             cache_db = get_cache_db_path(input_path)
             if cache_db.exists():
-                try:
-                    cache_db.unlink()
-                    click.echo(f"  Deleted SQLite cache database: {cache_db}")
-                except Exception as e:
-                    click.echo(f"  Warning: Failed to delete cache database: {e}")
+                with pass_lock(cache_db, announce=click.echo):
+                    if cache_module.discard_database_files(cache_db):
+                        click.echo(f"  Deleted SQLite cache database: {cache_db}")
+                    else:
+                        click.echo(
+                            "  Warning: Failed to delete cache database: "
+                            "a file is still in use"
+                        )
+                    cache_module.forget_cache_schema(cache_db)
 
             # Also clean up old JSON cache directories (migration cleanup)
             project_dirs = [

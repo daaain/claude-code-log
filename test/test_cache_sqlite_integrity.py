@@ -15,7 +15,7 @@ import pytest
 from claude_code_log.cache import (
     CacheManager,
     SessionCacheData,
-    _migrated_db_paths,
+    forget_cache_schema,
     discard_database_files,
     is_corrupt_database_error,
 )
@@ -1528,7 +1528,7 @@ class TestCorruptDatabaseRecovery:
         # `_populate` left this path in the process-level "migrations already
         # checked" memo, which would skip the pending migration. Real runs meet
         # this across processes; drop the entry to stand in for a fresh one.
-        _migrated_db_paths.discard(str(isolated_db_path))
+        forget_cache_schema(isolated_db_path)
 
         cache_manager = CacheManager(
             isolated_cache_dir, "1.0.0", db_path=isolated_db_path
@@ -1747,7 +1747,7 @@ class TestConnectionLease:
         jsonl = proj / "s.jsonl"
         jsonl.write_text(json.dumps(sample_user_entry.model_dump()), encoding="utf-8")
         cm.save_cached_entries(jsonl, [sample_user_entry])
-        _migrated_db_paths.discard(str(db))
+        forget_cache_schema(db)
         size = db.stat().st_size
         with open(db, "r+b") as f:
             f.truncate(size // 4)
@@ -1781,7 +1781,7 @@ class TestConnectionLease:
         jsonl = proj / "s.jsonl"
         jsonl.write_text(json.dumps(sample_user_entry.model_dump()), encoding="utf-8")
         cm.save_cached_entries(jsonl, [sample_user_entry])
-        _migrated_db_paths.discard(str(db))
+        forget_cache_schema(db)
 
         raw = sqlite3.connect(db)
         raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")

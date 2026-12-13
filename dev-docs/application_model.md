@@ -644,7 +644,14 @@ A `mode=ro` reader applies neither — it cannot switch journal modes and
 needs neither pragma. The runner's connection is outside the lifecycle
 described below and adds nothing to it: `_migrated_db_paths` memoises
 the migration check, so it opens once per process and database rather
-than per call. By default `_get_connection()` opens and closes a
+than per call. The memo is keyed on the file's identity (device, inode)
+and consulted on every read-write open (`ensure_cache_schema`, from
+`_open_connection`), not only by `CacheManager`: a `watch` or
+`serve --watch` can outlive its cache file, deleted by another process's
+`--clear-cache`, and its next pass's connection lease would otherwise
+recreate the file empty and then trust it. `--clear-cache` itself deletes
+the database with its `-wal`/`-shm` (`discard_database_files`) under the
+pass lock. By default `_get_connection()` opens and closes a
 connection per call, so no file handle lingers to block temp-dir cleanup
 on Windows. A build issues ~190 such opens, which dominates cache-build
 cost, so the converter wraps its hotspots (`ensure_fresh_cache`, the
