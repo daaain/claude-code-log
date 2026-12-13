@@ -32,7 +32,7 @@ from claude_code_log.converter import (
     process_projects_hierarchy,
 )
 from claude_code_log.cache import CacheManager, get_library_version
-from test.conftest import assert_regenerated
+from test.conftest import assert_regenerated, remove_generated_output
 
 # Path to realistic test data
 REAL_PROJECTS_DIR = Path(__file__).parent / "test_data" / "real_projects"
@@ -144,24 +144,14 @@ def real_projects_path() -> Path:
 def temp_projects_copy(real_projects_path: Path) -> Generator[Path, None, None]:
     """Create a temporary copy of test projects for isolated testing.
 
-    This fixture copies all test data to a temp directory and cleans up
-    any existing cache/HTML files to ensure fresh state for each test.
+    This fixture copies all test data to a temp directory and removes any
+    output an earlier run left in it, so each test starts from fresh state.
     """
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_projects = Path(temp_dir) / "projects"
         shutil.copytree(real_projects_path, temp_projects)
         _shrink_large_transcripts(temp_projects)
-
-        # Clean any existing cache/HTML to ensure fresh state
-        for project_dir in temp_projects.iterdir():
-            if project_dir.is_dir():
-                # Remove cache directory
-                cache_dir = project_dir / "cache"
-                if cache_dir.exists():
-                    shutil.rmtree(cache_dir)
-                # Remove HTML files
-                for html_file in project_dir.glob("*.html"):
-                    html_file.unlink()
+        remove_generated_output(temp_projects)
 
         yield temp_projects
 
@@ -177,15 +167,7 @@ def projects_with_cache(real_projects_path: Path) -> Generator[Path, None, None]
         temp_projects = Path(temp_dir) / "projects"
         shutil.copytree(real_projects_path, temp_projects)
         _shrink_large_transcripts(temp_projects)
-
-        # Clean any existing cache/HTML first
-        for project_dir in temp_projects.iterdir():
-            if project_dir.is_dir():
-                cache_dir = project_dir / "cache"
-                if cache_dir.exists():
-                    shutil.rmtree(cache_dir)
-                for html_file in project_dir.glob("*.html"):
-                    html_file.unlink()
+        remove_generated_output(temp_projects)
 
         # Generate cache/HTML for JSSoundRecorder (smallest project)
         jss_project = temp_projects / "-Users-dain-workspace-JSSoundRecorder"

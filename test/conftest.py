@@ -526,6 +526,34 @@ def assert_regenerated(path: "Path", previous_mtime: float) -> None:
     )
 
 
+def remove_generated_output(projects_dir: "Path") -> None:
+    """Delete what a run over ``projects_dir`` writes into it, in place.
+
+    For a copy of a fixture tree such as ``test_data/real_projects``: a run
+    pointed at the source in place leaves its output there, mostly
+    gitignored, and a whole-tree copy would hand it to the test. At the top
+    that is the index and the other site pages, the cache database with its
+    companions, and the vendored ``assets/``; in each project, its pages,
+    ``cache/`` and ``images/``. Transcripts are not touched.
+    """
+    import shutil
+
+    for entry in projects_dir.iterdir():
+        if entry.is_dir():
+            if entry.name == "assets":
+                shutil.rmtree(entry)
+                continue
+            for name in ("cache", "images"):
+                if (entry / name).is_dir():
+                    shutil.rmtree(entry / name)
+            for page in entry.glob("*.html"):
+                page.unlink()
+        elif entry.suffix in (".html", ".js") or entry.name.startswith(
+            "claude-code-log-cache.db"
+        ):
+            entry.unlink()
+
+
 def collect_page_errors(page: Any, url: str) -> list[str]:
     """Collect ``page``'s console errors and uncaught exceptions into a list.
 
