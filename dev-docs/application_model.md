@@ -1337,11 +1337,12 @@ conservative instead of failing a conversion.
 **On by default** at the CPU count, settled by the 16-core measurement
 below. `$CLAUDE_CODE_LOG_RENDER_JOBS` overrides: `1` or `off` disables it,
 `auto` is the default, an integer pins a count — see
-`render_pool.resolve_render_jobs`. The `watch` command uses it only for
-the conversion before its loop; each tick passes `jobs=1` /
-`render_jobs=1` and renders inline, because a tick
-re-renders a session file or two and cold workers would spend several
-times its CPU to save a fraction of a second, all day, on battery.
+`render_pool.resolve_render_jobs`. `watch` and `serve --watch` use it
+only for the conversion before their loop; each tick passes `jobs=1` /
+`render_jobs=1` (`serve`: its `--jobs` if given) and renders inline,
+because a tick re-renders a session file or two and cold workers would
+spend several times its CPU to save a fraction of a second, all day, on
+battery. Both loops also keep one `recent.RecentMemo` (below).
 `--jobs` never enables or disables it;
 it only caps it, so the two pool levels together can't oversubscribe. An
 explicit `convert_jsonl_to(render_jobs=N)` overrides the environment; the

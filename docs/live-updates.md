@@ -160,7 +160,8 @@ Only the conversion the watch runs when it starts, which may have a lot
 to catch up on, spreads over several processes
 (`CLAUDE_CODE_LOG_RENDER_JOBS`). Every later one renders in the watch's
 own process: it has a session file or two to redo, and starting workers
-for that would cost more CPU than it saves time.
+for that would cost more CPU than it saves time. `serve --watch` does the
+same, unless you pass `--jobs`, which then applies to every conversion.
 
 A `serve --watch` or `watch --all-projects` tick and a plain
 `claude-code-log` run over the same archive take turns rather than

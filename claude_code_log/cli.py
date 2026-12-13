@@ -2557,6 +2557,16 @@ def serve(
         # the steady state here -- one live project stale per tick means
         # `resolved_jobs == 1` and no pool.
         serve_store = ParsedEntryStore() if entry_store_enabled() else None
+        # And one recent-sessions memo, as `watch` owns one: a tick
+        # re-reads only the recent sessions that changed.
+        from .recent import RecentMemo
+
+        serve_memo = RecentMemo()
+        # A tick renders inline unless `--jobs` says otherwise, as in
+        # `watch`: it redoes a session file or two, and cold worker
+        # processes would spend several times its CPU to save a fraction
+        # of a second. The refresh before serving keeps the fan-out.
+        tick_jobs = jobs if jobs is not None else 1
 
         def reconvert(_changed: set[Path]) -> None:
             # The server never renders. It re-runs the ordinary conversion
@@ -2579,8 +2589,9 @@ def serve(
                 write_combined=False,
                 entry_store=serve_store,
                 theme=resolved_theme,
-                jobs=jobs,
+                jobs=tick_jobs,
                 show_temp_projects=show_temp_projects,
+                recent_memo=serve_memo,
             )
 
         def report(exc: BaseException) -> None:

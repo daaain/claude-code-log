@@ -375,6 +375,48 @@ class TestServeWatch:
             for t in threading.enumerate()
         )
 
+    @pytest.mark.parametrize(
+        ("args", "tick_jobs"), [([], 1), (["--jobs", "3"], 3)], ids=["default", "jobs"]
+    )
+    def test_ticks_render_inline_unless_jobs_says_otherwise(
+        self, tmp_path: Path, monkeypatch, args: list[str], tick_jobs: int
+    ) -> None:
+        """As in `watch`: only the refresh before serving fans out by
+        default, a tick renders inline, and one recent-sessions memo serves
+        every tick. An explicit `--jobs` is the user's choice for both."""
+        projects, proj, _sid = self._project(tmp_path)
+        import threading
+
+        import claude_code_log.cli as cli_mod
+        import claude_code_log.watch as watch_mod
+
+        calls: list[dict[str, object]] = []
+
+        def spy(*_args: object, **kwargs: object) -> Path:
+            calls.append(kwargs)
+            return proj
+
+        def tick_twice(engine, stop):
+            engine.on_change(set())
+            engine.on_change(set())
+            thread = threading.Thread(target=lambda: None)
+            thread.start()
+            return thread
+
+        monkeypatch.setattr(cli_mod, "process_projects_hierarchy", spy)
+        monkeypatch.setattr(watch_mod.WatchEngine, "run_in_thread", tick_twice)
+        result = self._invoke(projects, ["--watch", *args], monkeypatch)
+
+        assert result.exit_code == 0, result.output
+        startup_jobs = tick_jobs if args else None
+        assert [call.get("jobs") for call in calls] == [
+            startup_jobs,
+            tick_jobs,
+            tick_jobs,
+        ]
+        memos = [call.get("recent_memo") for call in calls[1:]]
+        assert memos[0] is not None and memos[1] is memos[0]
+
     def test_without_the_flag_no_engine_runs(self, tmp_path: Path, monkeypatch) -> None:
         projects, _proj, _sid = self._project(tmp_path)
         import claude_code_log.watch as watch_mod
