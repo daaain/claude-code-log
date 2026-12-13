@@ -3557,6 +3557,26 @@ class CacheManager:
 
         self._write_or_defer(write, sidecar=True)
 
+    def has_activity_entries(self) -> bool:
+        """Whether any cached entry of this project is a user, assistant or
+        queue-operation entry (``utils.ACTIVITY_ENTRY_TYPES``): the
+        incremental refresh's test for a project whose last activity has to
+        fall back to its newest entry. Scans only this project's rows (its
+        ``project_id`` index) and stops at the first match, so it is
+        instant for any project with conversation in it."""
+        if self._project_id is None:
+            return False
+        from .utils import ACTIVITY_ENTRY_TYPES
+
+        placeholders = ",".join("?" for _ in ACTIVITY_ENTRY_TYPES)
+        with self._get_connection() as conn:
+            row = conn.execute(
+                f"SELECT 1 FROM messages WHERE project_id = ?"
+                f" AND type IN ({placeholders}) LIMIT 1",
+                (self._project_id, *sorted(ACTIVITY_ENTRY_TYPES)),
+            ).fetchone()
+        return row is not None
+
     def get_working_directories(self) -> List[str]:
         """Get list of working directories associated with this project.
 

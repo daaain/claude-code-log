@@ -4996,7 +4996,8 @@ def _incremental_cache_refresh(
         # extension candidates — attachments included. The latest is last
         # activity (compute_project_aggregates): only an activity entry
         # extends it, and the newest entry stands in only for a project
-        # that has none.
+        # that has none. The closure can't tell that alone, so when it
+        # holds no activity but a newer entry, the cache is asked.
         earliest = cached_project.earliest_timestamp
         latest = cached_project.latest_timestamp
         latest_activity = latest_any = ""
@@ -5011,7 +5012,11 @@ def _incremental_cache_refresh(
                     latest_activity = ts
         if latest_activity > latest:
             latest = latest_activity
-        elif not latest:
+        elif not latest or (
+            not latest_activity
+            and latest_any > latest
+            and not cache_manager.has_activity_entries()
+        ):
             latest = latest_any
 
         cache_manager.update_session_cache(p_rows)

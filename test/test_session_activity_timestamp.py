@@ -297,6 +297,50 @@ def test_a_plugin_notice_leaves_the_session_and_project_where_they_were(
     assert "copy-buttons@shuhari installed and active" in page
 
 
+@pytest.mark.parametrize("incremental", ["1", "0"], ids=["incremental", "full"])
+def test_a_project_without_conversation_follows_its_newest_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incremental: str
+) -> None:
+    """A project whose sessions hold no conversation at all (only, say,
+    slash commands) has its newest entry as its last activity. A new
+    entry moves it on, through the incremental refresh as through a full
+    one, which sees only the files that changed and so asks the cache
+    whether the project has activity anywhere else."""
+    from claude_code_log import converter
+
+    monkeypatch.setenv("CLAUDE_CODE_LOG_INCREMENTAL_CACHE", incremental)
+    projects_dir = tmp_path / "projects"
+    project = projects_dir / "-commands-only"
+    project.mkdir(parents=True)
+    db_path = projects_dir / "cache.db"
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(db_path))
+    for n in range(4):
+        sid = f"sess-cmd-{n}"
+        entry = _system(
+            f"{sid}-s", "", f"2026-12-0{n + 1}T09:00:00Z", "local_command", "/config"
+        )
+        _write(
+            project / f"{sid}.jsonl", [{**entry, "sessionId": sid, "parentUuid": None}]
+        )
+    _pass(projects_dir)
+    assert _rows(db_path)[1]["-commands-only"].startswith("2026-12-04T09:00")
+
+    refreshed: List[bool] = []
+    real_refresh = converter._incremental_cache_refresh
+
+    def spy(*args: Any, **kwargs: Any) -> bool:
+        refreshed.append(real_refresh(*args, **kwargs))
+        return refreshed[-1]
+
+    monkeypatch.setattr(converter, "_incremental_cache_refresh", spy)
+    later = _system("sess-cmd-0-t", "sess-cmd-0-s", DAY_3, "local_command", "/model")
+    _write(project / "sess-cmd-0.jsonl", [{**later, "sessionId": "sess-cmd-0"}])
+    _pass(projects_dir)
+
+    assert refreshed == ([True] if incremental == "1" else [])
+    assert _rows(db_path)[1]["-commands-only"].startswith("2026-12-13T16:25")
+
+
 # ---- migration 020: rows cached under the old rule ----
 
 
