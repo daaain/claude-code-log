@@ -5159,7 +5159,7 @@ def ensure_fresh_cache_detailed(
             if cache_manager.has_cached_files()
             else cache_manager.cold_build()
         )
-        with scope:
+        with _forget_on_failure(entry_store, modified_files), scope:
             # Streaming stage 4: when the update is driven purely by
             # changed files over a populated cache, refresh from those
             # files' bounded closure instead of loading the whole
@@ -5200,6 +5200,29 @@ def ensure_fresh_cache_detailed(
             )
             _update_cache_with_session_data(cache_manager, messages)
     return CacheRefresh.FULL
+
+
+@contextlib.contextmanager
+def _forget_on_failure(
+    entry_store: "Optional[ParsedEntryStore]", files: list[Path]
+) -> Iterator[None]:
+    """Drop ``files`` from a caller's store if the refresh scope fails.
+
+    The incremental refresh puts each modified file's parse (entries and
+    resumable prefix) in the store before the scope's merge commits the
+    rows it parsed. When the merge fails, the cache is as it was, but a
+    store a watch keeps across ticks would still hold the parse; the
+    retry, the pass's own or the next tick's, would take it, return
+    before writing rows, and leave the file current with its new lines
+    missing.
+    """
+    try:
+        yield
+    except BaseException:
+        if entry_store is not None:
+            for path in files:
+                entry_store.forget(path)
+        raise
 
 
 def _update_cache_with_session_data(

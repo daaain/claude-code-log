@@ -1009,3 +1009,60 @@ class TestHierarchyCallerOwnedStore:
         self._tick(off_projects)
 
         assert _session_files(on_jsonl.parent) == _session_files(off_jsonl.parent)
+
+
+def test_a_refresh_that_fails_to_commit_leaves_nothing_in_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The incremental refresh puts each modified file's entries (and its
+    resumable prefix) in the store before the merge commits their rows.
+    If the merge then fails, the cache is as it was, but a store kept by
+    a watch would still hold the parse, and the retry (the pass's own,
+    or the next tick) would take the store's entries and never write the
+    rows: the file reads as current with its new lines missing. So a
+    refresh that fails forgets what it put."""
+    import sqlite3
+
+    from claude_code_log.cache import CacheManager
+
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(tmp_path / "cache.db"))
+    work_dir = _copy_project(tmp_path)
+    trunk = _busiest_trunk(work_dir)
+    store = ParsedEntryStore()
+    convert_jsonl_to("html", work_dir, silent=True, entry_store=store)
+
+    refreshed: list[bool] = []
+    real_refresh = converter._incremental_cache_refresh
+
+    def spy(*args: Any, **kwargs: Any) -> bool:
+        refreshed.append(real_refresh(*args, **kwargs))
+        return refreshed[-1]
+
+    monkeypatch.setattr(converter, "_incremental_cache_refresh", spy)
+    real_merge = CacheManager._merge_refresh
+    attempts: list[int] = []
+
+    def locked_once(self: CacheManager, *args: Any, **kwargs: Any) -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_merge(self, *args, **kwargs)
+
+    monkeypatch.setattr(CacheManager, "_merge_refresh", locked_once)
+    _append_entry(trunk, "appended-after-a-failed-merge", "one more prompt")
+    try:
+        convert_jsonl_to("html", work_dir, silent=True, entry_store=store)
+    except sqlite3.OperationalError:
+        pass  # whether the conversion reports or raises it, the retry follows
+    convert_jsonl_to("html", work_dir, silent=True, entry_store=store)
+
+    assert len(attempts) >= 2, "the merge never ran twice"
+    assert refreshed and refreshed[-1], "the retry was not the incremental refresh"
+    with sqlite3.connect(tmp_path / "cache.db") as conn:
+        stored = conn.execute(
+            "SELECT COUNT(*) FROM messages m JOIN cached_files f ON f.id = m.file_id"
+            " WHERE f.file_name = ? AND m._uuid = ?",
+            (trunk.name, "appended-after-a-failed-merge"),
+        ).fetchone()[0]
+    conn.close()
+    assert stored == 1

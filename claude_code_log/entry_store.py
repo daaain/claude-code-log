@@ -303,6 +303,18 @@ class ParsedEntryStore:
         if dropped is not None:
             self._bytes -= dropped.resident_len
 
+    def forget(self, path: Path) -> None:
+        """Hold nothing for ``path``: neither its entries nor its prefix.
+
+        For a refresh that failed to commit (see `ensure_fresh_cache`):
+        what it put here describes rows the cache never received, and a
+        later refresh that trusted it would skip writing them.
+        """
+        dropped = self._held.pop(str(path), None)
+        if dropped is not None:
+            self._bytes -= dropped[2]
+        self.drop_prefix(path)
+
     # ---- writing ---------------------------------------------------------
 
     def put(

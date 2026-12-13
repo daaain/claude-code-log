@@ -2967,15 +2967,17 @@ def watch(
         """
         if output is not None or output_format != "html":
             return
-        archive = root if all_projects else root.parent
-        if archive.resolve() != projects_path.resolve():
+        # An archive watch's root is the archive, whichever it is; a
+        # project's must sit in the projects directory.
+        archive = root if all_projects else projects_path
+        if not all_projects and root.parent.resolve() != projects_path.resolve():
             return
         from . import recent
 
         try:
             recent.write_recent_data(
-                projects_path,
-                projects_path,
+                archive,
+                archive,
                 memo=recent_memo,
                 session_pages=individual,
                 show_temp_projects=show_temp_projects,
@@ -3032,6 +3034,7 @@ def watch(
         if ticks is not None:
             if catch_up:
                 hierarchy_pass(jobs=None)
+                ticks.full_pass_finished()
             else:
                 ticks.on_change(changed)
         else:

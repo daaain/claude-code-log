@@ -692,16 +692,73 @@ class TestScopedArchiveTicks:
         assert calls == [], "nothing changed since the last full pass"
 
         ticks.on_change({archive / "-a" / "s1.jsonl"})
-        ticks.on_idle()
-        assert calls == ["scoped -a", "full"], "overdue: the first change after"
+        assert calls == ["full"], "overdue: the change gets the full pass"
         ticks.on_change({archive / "-a" / "s1.jsonl"})
         clock.advance(100)
         ticks.on_idle()
-        assert calls == ["scoped -a", "full", "scoped -a"], "not due yet"
+        assert calls == ["full", "scoped -a"], "not due yet"
         clock.advance(200)
         ticks.on_idle()
         ticks.on_idle()
-        assert calls == ["scoped -a", "full", "scoped -a", "full"]
+        assert calls == ["full", "scoped -a", "full"]
+
+    def test_the_timer_is_kept_under_continuous_activity(self, archive: Path) -> None:
+        """With changes pending on every poll the engine never idles, so
+        an overdue change runs the full pass itself (CodeRabbit, #446)."""
+        clock = FakeClock()
+        ticks, calls = self._ticks(archive, clock)
+        for _ in range(4):
+            clock.advance(120)
+            ticks.on_change({archive / "-a" / "s1.jsonl"})
+        assert calls == ["scoped -a", "scoped -a", "full", "scoped -a"]
+
+    def test_a_session_made_during_the_full_pass_is_still_new(
+        self, archive: Path
+    ) -> None:
+        """The session list is taken before the full pass, so one written
+        while it ran (and maybe missed by it) brings the next full pass."""
+        new = archive / "-b" / "s2.jsonl"
+        calls: list[str] = []
+
+        def full_pass() -> None:
+            calls.append("full")
+            new.write_text("{}\n", encoding="utf-8")
+
+        ticks = ScopedArchiveTicks(
+            archive,
+            full_pass=full_pass,
+            scoped_pass=lambda dirs: calls.append("scoped"),
+            clock=FakeClock(),
+        )
+        (archive / "-a" / "s3.jsonl").write_text("{}\n", encoding="utf-8")
+        ticks.on_change({archive / "-a" / "s3.jsonl"})
+        ticks.on_change({new})
+        assert calls == ["full", "full"]
+
+    def test_a_session_file_follows_the_platforms_case_rule(
+        self, archive: Path
+    ) -> None:
+        """As the walk and the converter's discovery do: ``UP.JSONL`` is a
+        new session on Windows, and not a transcript on POSIX."""
+        ticks, calls = self._ticks(archive, FakeClock())
+        upper = archive / "-a" / "UP.JSONL"
+        upper.write_text("{}\n", encoding="utf-8")
+        ticks.on_change({upper})
+        expected = "full" if fnmatch.fnmatch("UP.JSONL", "*.jsonl") else "scoped -a"
+        assert calls == [expected]
+
+    def test_the_interval_runs_from_the_end_of_the_catch_up(
+        self, archive: Path
+    ) -> None:
+        """Built before the catch-up, so that pass's session list is the
+        one taken before it; a long catch-up does not make the first tick
+        overdue."""
+        clock = FakeClock()
+        ticks, calls = self._ticks(archive, clock)
+        clock.advance(400)  # the catch-up
+        ticks.full_pass_finished()
+        ticks.on_change({archive / "-a" / "s1.jsonl"})
+        assert calls == ["scoped -a"]
 
     def test_an_interval_of_zero_rewrites_the_index_on_every_change(
         self, archive: Path

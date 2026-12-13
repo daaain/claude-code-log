@@ -6,7 +6,6 @@ the wiring actually converts.
 """
 
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -562,6 +561,43 @@ class TestServeAllowHost:
         assert "hostname" in result.output
 
 
+class TestArchiveWatchRecentPage:
+    def test_an_explicit_archive_gets_its_own_recent_page(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """`watch /archive --all-projects` without --projects-dir: a tick
+        refreshes /archive's recent page, not the default archive's."""
+        archive = tmp_path / "elsewhere"
+        proj = archive / "-tmp-demo"
+        proj.mkdir(parents=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        (proj / f"{sid}.jsonl").write_text(_entry("u0", "hello", sid), encoding="utf-8")
+
+        import claude_code_log.cli as cli_mod
+        import claude_code_log.recent as recent_mod
+        import claude_code_log.watch as watch_mod
+
+        written: list[tuple[Path, Path]] = []
+        monkeypatch.setattr(cli_mod, "process_projects_hierarchy", lambda *a, **k: None)
+        monkeypatch.setattr(
+            recent_mod,
+            "write_recent_data",
+            lambda index_dir, projects_dir, **_kw: written.append(
+                (index_dir, projects_dir)
+            ),
+        )
+        monkeypatch.setattr(
+            watch_mod.WatchEngine,
+            "run",
+            lambda engine, stop=None: engine.on_change({proj / f"{sid}.jsonl"}),
+        )
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        result = CliRunner().invoke(main, ["watch", str(archive), "--all-projects"])
+
+        assert result.exit_code == 0, result.output
+        assert written == [(archive, archive)]
+
+
 class TestArchiveWatchEndToEnd:
     """`watch --all-projects` with real conversions: a tick rewrites the
     changed session's page and the recent page's data, not the index; a
@@ -612,9 +648,13 @@ class TestArchiveWatchEndToEnd:
         assert seen["index_unchanged"] is True
         assert seen["index_has_new"] is True
 
-    def test_the_timer_refreshes_the_index_after_a_scoped_tick(
+    def test_a_tick_within_the_interval_leaves_the_index_for_the_timer(
         self, tmp_path: Path, monkeypatch
     ) -> None:
+        """With real conversions: a scoped tick, and an idle poll before the
+        interval is up, both leave index.html as the catch-up wrote it.
+        (When the timer is due is the policy's, tested with a fake clock in
+        test_watch_engine.py.)"""
         import claude_code_log.watch as watch_mod
 
         projects = tmp_path / "projects"
@@ -627,6 +667,7 @@ class TestArchiveWatchEndToEnd:
         stamps: list[int] = []
 
         def run(engine, stop=None):
+            stamps.append(index.stat().st_mtime_ns)
             with session.open("a", encoding="utf-8") as f:
                 f.write(
                     _entry("u1", "more", sid).replace(
@@ -635,7 +676,7 @@ class TestArchiveWatchEndToEnd:
                 )
             engine.on_change({session})
             stamps.append(index.stat().st_mtime_ns)
-            engine._on_idle()  # not due: the interval is an hour
+            engine._on_idle()
             stamps.append(index.stat().st_mtime_ns)
 
         monkeypatch.setattr(watch_mod.WatchEngine, "run", run)
@@ -652,35 +693,4 @@ class TestArchiveWatchEndToEnd:
             ],
         )
         assert result.exit_code == 0, result.output
-        assert stamps[0] == stamps[1]
-
-        stamps.clear()
-
-        def run_due(engine, stop=None):
-            with session.open("a", encoding="utf-8") as f:
-                f.write(
-                    _entry("u2", "even more", sid).replace(
-                        '"parentUuid": null', '"parentUuid": "u1"'
-                    )
-                )
-            engine.on_change({session})
-            stamps.append(index.stat().st_mtime_ns)
-            time.sleep(0.02)
-            engine._on_idle()  # due: the interval has passed
-            stamps.append(index.stat().st_mtime_ns)
-
-        monkeypatch.setattr(watch_mod.WatchEngine, "run", run_due)
-        result = CliRunner().invoke(
-            main,
-            [
-                "watch",
-                str(projects),
-                "--all-projects",
-                "--projects-dir",
-                str(projects),
-                "--index-interval",
-                "0.01",
-            ],
-        )
-        assert result.exit_code == 0, result.output
-        assert stamps[1] > stamps[0]
+        assert stamps[0] == stamps[1] == stamps[2]

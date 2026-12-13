@@ -237,7 +237,7 @@ class ScopedArchiveTicks:
 
     ``index_interval <= 0`` runs the full pass on every change, as before.
     The caller runs the first full pass (the catch-up before the loop)
-    itself, before building this.
+    itself, after building this, and says so (``full_pass_finished``).
     """
 
     def __init__(
@@ -259,11 +259,15 @@ class ScopedArchiveTicks:
         self._sessions = self._session_files()
 
     def _session_files(self) -> set[Path]:
+        # `Path.glob` follows the platform's case rule, as the converter's
+        # discovery does; `_reshapes_the_archive` matches it with fnmatch.
         return set(self.root.glob("*/*.jsonl"))
 
     def _reshapes_the_archive(self, changed: Iterable[Path]) -> bool:
         for path in changed:
-            if path.suffix != ".jsonl" or path.parent.parent != self.root:
+            if path.parent.parent != self.root or not fnmatch.fnmatch(
+                path.name, "*.jsonl"
+            ):
                 continue  # not a session transcript
             if path.exists() != (path in self._sessions):
                 return True
@@ -275,12 +279,26 @@ class ScopedArchiveTicks:
             if self.index_interval > 0
             else None
         )
-        if dirs is None or self._reshapes_the_archive(changed):
+        # Overdue: the full pass covers this change too. Checked here as well
+        # as in on_idle, because under continuous activity the engine never
+        # has a quiet poll to call that from.
+        if (
+            dirs is None
+            or self._reshapes_the_archive(changed)
+            or self._clock() - self._last_full >= self.index_interval
+        ):
             self._run_full_pass()
             return
         if dirs:
             self.scoped_pass(dirs)
             self._dirty = True
+
+    def full_pass_finished(self) -> None:
+        """The caller's own full pass (the catch-up before the loop) has
+        just finished: the interval runs from now. The session list stays
+        the one taken when this was built, before that pass."""
+        self._last_full = self._clock()
+        self._dirty = False
 
     def on_idle(self) -> bool:
         """Run the full pass if it is due; True if it ran."""
@@ -290,10 +308,14 @@ class ScopedArchiveTicks:
         return False
 
     def _run_full_pass(self) -> None:
+        # The session list the pass is about to index, taken before it: a
+        # session written while it runs, which it may have missed, stays
+        # new and brings the next full pass.
+        sessions = self._session_files()
         self.full_pass()
         self._last_full = self._clock()
         self._dirty = False
-        self._sessions = self._session_files()
+        self._sessions = sessions
 
 
 class WatchEngine:
