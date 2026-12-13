@@ -1337,7 +1337,13 @@ conservative instead of failing a conversion.
 **On by default** at the CPU count, settled by the 16-core measurement
 below. `$CLAUDE_CODE_LOG_RENDER_JOBS` overrides: `1` or `off` disables it,
 `auto` is the default, an integer pins a count — see
-`render_pool.resolve_render_jobs`. `--jobs` never enables or disables it;
+`render_pool.resolve_render_jobs`. `watch` and `serve --watch` use it
+only for the conversion before their loop; each tick passes `jobs=1` /
+`render_jobs=1` (`serve`: its `--jobs` if given) and renders inline,
+because a tick re-renders a session file or two and cold workers would
+spend several times its CPU to save a fraction of a second, all day, on
+battery. Both loops also keep one `recent.RecentMemo` (below).
+`--jobs` never enables or disables it;
 it only caps it, so the two pool levels together can't oversubscribe. An
 explicit `convert_jsonl_to(render_jobs=N)` overrides the environment; the
 default `None` consults it. `render_dispatch.build_render_pool` declines regardless for
@@ -1751,6 +1757,27 @@ false positive costs one no-op conversion, while the conversion already
 knows precisely what is stale. Two file classes are excluded because both
 land in the watched tree and would make the loop feed itself: dot-prefixed
 atomic-write temp files, and generated output.
+
+**Two speeds.** Even as a `scandir` walk, a whole archive is ~2,000
+directories and ~0.1 s a walk (measured on a 6,700-transcript archive);
+at the old four polls a second that held ~42% of a core while nothing
+changed, ~82% of an all-projects watch's CPU against ~18% converting. So
+the walk (`_walk`) schedules its successor by its own cost, at most
+`FULL_SCAN_BUDGET` (2%) of a core and at least every
+`MAX_FULL_SCAN_INTERVAL` (30 s), and the polls in between (every
+`--interval`, 0.5 s) re-stat only the *hot* files (`_poll_hot`): those
+that changed within `HOT_FOR` (10 min), seeded at `prime` from recent
+mtimes. A project's tree walks in about a millisecond, so a one-project
+watch still walks on every poll, as do the tests, whose fake clock the
+walk does not move. What waits for a walk (~4 s on that archive) is a
+file nothing wrote lately: a new session or sub-agent file, or a session
+resumed after a quiet spell; its first change makes it hot. The walk
+also skips directories that never hold a transcript (`PRUNED_DIRS`:
+Claude Code's `tool-results` and `memory`, our `assets` and `images`),
+600 of those 2,000, though never a root's own children: under an
+archive root those are projects, which can have any name. It prunes by
+name rather than following Claude Code's layout because a watch root
+can be any tree, a Codex one included.
 
 Debounce is a quiet period (`--quiet-period`, 300ms) with a max-latency
 cap (`--max-latency`, 2s): a turn writes several entries in quick
@@ -2595,14 +2622,18 @@ recent-play`.
 `cli.watch` calls `recent.write_recent_data` after each
 single-project tick (default layout only: no `--output`, and the watched
 project inside the projects directory), since that path never rewrites
-the index; `watch --all-projects` gets the page from the hierarchy run.
-The loop keeps one `recent.RecentMemo` for its life. A session's
+the index; `watch --all-projects` gets the page from the hierarchy run,
+handing it the same memo (`process_projects_hierarchy(recent_memo=…)`,
+left unused under a date window, whose summaries hold only the window's
+part). The loop keeps one `recent.RecentMemo` for its life. A session's
 `SessionSummary` (`read_session`: every turn, its background work, the
 rendered last prompt and message) is a function of its entries alone, so
 the memo keeps it keyed on a fingerprint of exactly the cached rows
 `load_session_entries` reads — their count and highest id, fetched in
-the session-rows query through `idx_messages_project_session_ts` — and a
-tick re-reads only the sessions whose fingerprint moved. (Not the session
+the session-rows query through `idx_messages_project_session_ts`, plus
+the cache's creation time (`_schema_version`), since a cache rebuilt
+under a running watch numbers its rows from 1 again — and a tick
+re-reads only the sessions whose fingerprint moved. (Not the session
 row's `last_timestamp` / `message_count`: those skip attachments, and an
 attachment can end background work.)
 the clock (`SessionSummary.at`: the turn horizon, which background items

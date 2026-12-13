@@ -143,7 +143,9 @@ class TestEveryPathCarriesTheTheme:
 
         class _Engine:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                self.stats = type("S", (), {"conversions": 0, "polls": 0, "errors": 0})
+                self.stats = type(
+                    "S", (), {"conversions": 0, "polls": 0, "walks": 0, "errors": 0}
+                )
 
             def prime(self) -> None:
                 pass

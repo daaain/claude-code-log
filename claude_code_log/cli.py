@@ -2557,6 +2557,16 @@ def serve(
         # the steady state here -- one live project stale per tick means
         # `resolved_jobs == 1` and no pool.
         serve_store = ParsedEntryStore() if entry_store_enabled() else None
+        # And one recent-sessions memo, as `watch` owns one: a tick
+        # re-reads only the recent sessions that changed.
+        from .recent import RecentMemo
+
+        serve_memo = RecentMemo()
+        # A tick renders inline unless `--jobs` says otherwise, as in
+        # `watch`: it redoes a session file or two, and cold worker
+        # processes would spend several times its CPU to save a fraction
+        # of a second. The refresh before serving keeps the fan-out.
+        tick_jobs = jobs if jobs is not None else 1
 
         def reconvert(_changed: set[Path]) -> None:
             # The server never renders. It re-runs the ordinary conversion
@@ -2579,8 +2589,9 @@ def serve(
                 write_combined=False,
                 entry_store=serve_store,
                 theme=resolved_theme,
-                jobs=jobs,
+                jobs=tick_jobs,
                 show_temp_projects=show_temp_projects,
+                recent_memo=serve_memo,
             )
 
         def report(exc: BaseException) -> None:
@@ -2776,7 +2787,11 @@ def _build_search_index(
     type=float,
     default=DEFAULT_POLL_INTERVAL,
     show_default=True,
-    help="Seconds between filesystem polls.",
+    help=(
+        "Seconds between polls of the transcripts written in the last ten "
+        "minutes. The whole tree is walked as often as its size allows: on "
+        "every poll for a project, every few seconds for a large archive."
+    ),
 )
 @click.option(
     "--quiet-period",
@@ -2893,8 +2908,15 @@ def watch(
         except Exception as exc:
             click.echo(f"  recent sessions not refreshed: {exc!r}", err=True)
 
-    def convert(_changed: set[Path]) -> None:
+    def convert(_changed: set[Path], *, catch_up: bool = False) -> None:
+        """Convert what is stale. Only the ``catch_up`` before the loop,
+        which may find a lot to do, fans out over worker processes; a tick
+        renders inline. A tick's work is a session file or two, and the
+        workers each start cold (import, empty memo caches), so fanning it
+        out spends several times the CPU to save a fraction of a second:
+        on battery, the wrong trade for a loop that runs all day."""
         started = time.monotonic()
+        jobs = None if catch_up else 1
         if all_projects:
             process_projects_hierarchy(
                 root,
@@ -2905,6 +2927,8 @@ def watch(
                 generate_individual_sessions=individual,
                 theme=resolved_theme,
                 show_temp_projects=show_temp_projects,
+                jobs=jobs,
+                recent_memo=recent_memo,
             )
         else:
             convert_jsonl_to(
@@ -2919,6 +2943,7 @@ def watch(
                 generate_individual_sessions=individual,
                 entry_store=store,
                 theme=resolved_theme,
+                render_jobs=jobs,
             )
             refresh_recent()
         click.echo(
@@ -2952,7 +2977,7 @@ def watch(
     # where the loop should carry on; this one is fatal, and gets the
     # same one-line diagnosis `convert` gives rather than a traceback.
     try:
-        convert(set())
+        convert(set(), catch_up=True)
     except Exception as e:
         if debug:
             traceback.print_exc()
@@ -2965,7 +2990,8 @@ def watch(
         click.echo("\nStopping.")
     click.echo(
         f"{engine.stats.conversions} conversions, "
-        f"{engine.stats.polls} polls, {engine.stats.errors} errors."
+        f"{engine.stats.polls} polls ({engine.stats.walks} full walks), "
+        f"{engine.stats.errors} errors."
     )
 
 

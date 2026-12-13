@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .entry_store import ParsedEntryStore
     from .fragment_store import RenderFragmentStore
     from .providers.base import ProviderTokenTotals
+    from .recent import RecentMemo
     from .render_pool import RenderPool
 
 from .utils import (
@@ -7141,6 +7142,7 @@ def process_projects_hierarchy(
     failed_projects: Optional[List[str]] = None,
     force: bool = False,
     show_temp_projects: bool = False,
+    recent_memo: "Optional[RecentMemo]" = None,
 ) -> Path:
     """Process the entire ~/.claude/projects/ hierarchy and create linked output files.
 
@@ -7156,6 +7158,10 @@ def process_projects_hierarchy(
     ``failed_projects`` to have the name of each such project appended to
     it, so a caller can tell a complete pass from one that lost projects
     (the CLI exits non-zero on the latter).
+
+    ``recent_memo`` carries the recent page's session summaries from one
+    pass to the next (``recent.RecentMemo``): ``watch --all-projects``
+    owns one, so a tick re-reads only the recent sessions that changed.
     """
     from .pass_lock import pass_lock
     from .search import deferred_index_maintenance
@@ -7215,6 +7221,7 @@ def process_projects_hierarchy(
                 failed_projects=failed_projects,
                 force=force,
                 show_temp_projects=show_temp_projects,
+                recent_memo=recent_memo,
             )
         if use_cache:
             # The pass's workers have all exited: the files they rewrote
@@ -7244,6 +7251,7 @@ def _write_recent_page(
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
     show_temp_projects: bool = False,
+    memo: "Optional[RecentMemo]" = None,
 ) -> None:
     """Write ``recent.html`` and its ``recent-data.js`` next to the index.
 
@@ -7257,7 +7265,9 @@ def _write_recent_page(
     window's sessions, those of the index's cards, each with the window's
     part of it, and names the window. Sessions run in a temp dir are left
     out unless ``show_temp_projects``, as the index folds their projects.
-    A failure here must never fail the conversion: the page is a
+    ``memo`` keeps unchanged sessions' summaries between passes; a date
+    window's summaries hold only the window's part, so it is left alone
+    under one. A failure here must never fail the conversion: the page is a
     convenience next to the index, not part of it.
     """
     from .recent import (
@@ -7297,6 +7307,7 @@ def _write_recent_page(
             href_for=lambda _project, sid: links.get(sid),
             window=window,
             show_temp_projects=show_temp_projects,
+            memo=memo if window is None else None,
         )
         atomic_write_text(index_dir / RECENT_DATA, recent_data_js(payload))
         atomic_write_text(index_dir / RECENT_PAGE, generate_recent_html(theme, label))
@@ -7352,6 +7363,7 @@ def _process_projects_hierarchy(
     failed_projects: Optional[List[str]] = None,
     force: bool = False,
     show_temp_projects: bool = False,
+    recent_memo: "Optional[RecentMemo]" = None,
 ) -> Path:
     """Process the entire ~/.claude/projects/ hierarchy and create linked output files.
 
@@ -8287,6 +8299,7 @@ def _process_projects_hierarchy(
             from_date=from_date,
             to_date=to_date,
             show_temp_projects=show_temp_projects,
+            memo=recent_memo,
         )
 
     # Count total sessions from project summaries
