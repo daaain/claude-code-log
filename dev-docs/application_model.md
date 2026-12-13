@@ -1774,9 +1774,10 @@ file nothing wrote lately: a new session or sub-agent file, or a session
 resumed after a quiet spell; its first change makes it hot. The walk
 also skips directories that never hold a transcript (`PRUNED_DIRS`:
 Claude Code's `tool-results` and `memory`, our `assets` and `images`),
-600 of those 2,000. It prunes by name rather than following Claude
-Code's layout because a watch root can be any tree, a Codex one
-included.
+600 of those 2,000, though never a root's own children: under an
+archive root those are projects, which can have any name. It prunes by
+name rather than following Claude Code's layout because a watch root
+can be any tree, a Codex one included.
 
 Debounce is a quiet period (`--quiet-period`, 300ms) with a max-latency
 cap (`--max-latency`, 2s): a turn writes several entries in quick
@@ -2620,8 +2621,10 @@ part). The loop keeps one `recent.RecentMemo` for its life. A session's
 rendered last prompt and message) is a function of its entries alone, so
 the memo keeps it keyed on a fingerprint of exactly the cached rows
 `load_session_entries` reads — their count and highest id, fetched in
-the session-rows query through `idx_messages_project_session_ts` — and a
-tick re-reads only the sessions whose fingerprint moved. (Not the session
+the session-rows query through `idx_messages_project_session_ts`, plus
+the cache's creation time (`_schema_version`), since a cache rebuilt
+under a running watch numbers its rows from 1 again — and a tick
+re-reads only the sessions whose fingerprint moved. (Not the session
 row's `last_timestamp` / `message_count`: those skip attachments, and an
 attachment can end background work.)
 the clock (`SessionSummary.at`: the turn horizon, which background items

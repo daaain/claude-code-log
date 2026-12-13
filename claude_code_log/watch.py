@@ -89,7 +89,9 @@ IGNORED_PREFIXES = (".",)
 # them: Claude Code's own `tool-results` (large tool outputs) and `memory`
 # (auto-memory notes), and this tool's `assets` and `images` output. On a
 # real archive they were 600 of the 2,000 directories each walk listed.
-# Matched by name below a root, never the root itself.
+# Matched by name, never for a root or a root's own children: under an
+# archive root those are projects, which can have any name (a one-project
+# root then lists its own `assets` and `memory`, which costs nothing).
 PRUNED_DIRS = frozenset({"tool-results", "memory", "assets", "images"})
 
 
@@ -129,16 +131,18 @@ def scan(roots: Iterable[Path]) -> dict[Path, FileStamp]:
     a transcript tree is a symlink, and not following rules out a loop.
     """
     stamps: dict[Path, FileStamp] = {}
-    pending = [os.fspath(root) for root in roots]
+    # A root's own children are never pruned: under an archive root they
+    # are projects, and a project can have any name.
+    pending = [(os.fspath(root), True) for root in roots]
     while pending:
-        directory = pending.pop()
+        directory, is_root = pending.pop()
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name not in PRUNED_DIRS:
-                                pending.append(entry.path)
+                            if is_root or entry.name not in PRUNED_DIRS:
+                                pending.append((entry.path, False))
                             continue
                         if not _is_watched_name(entry.name):
                             continue

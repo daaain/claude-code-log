@@ -326,7 +326,7 @@ class TestScanParity:
                 for path in root.glob(pattern):
                     if path.name.startswith(IGNORED_PREFIXES):
                         continue
-                    if PRUNED_DIRS & set(path.relative_to(root).parts[:-1]):
+                    if PRUNED_DIRS & set(path.relative_to(root).parts[1:-1]):
                         continue
                     st = path.stat()
                     stamps[path] = (st.st_size, st.st_mtime_ns)
@@ -522,7 +522,8 @@ class TestPruning:
         """Claude Code's ``tool-results`` and ``memory`` folders and our own
         ``assets`` and ``images`` output hold no transcript; on a real
         archive they were 600 of the 2,000 directories each walk listed."""
-        project = tmp_path / "p"
+        root = tmp_path / "projects"
+        project = root / "p"
         session = project / "s1"
         (session / "subagents").mkdir(parents=True)
         (project / "s1.jsonl").write_text("{}\n", encoding="utf-8")
@@ -532,7 +533,18 @@ class TestPruning:
             d = session / pruned if pruned != "assets" else project / pruned
             d.mkdir()
             (d / "x.jsonl").write_text("{}\n", encoding="utf-8")
-        assert set(scan([project])) == {
+        assert set(scan([root])) == {
             project / "s1.jsonl",
             session / "subagents" / "agent-a.jsonl",
         }
+
+    def test_a_projects_name_is_never_pruned(self, tmp_path: Path) -> None:
+        """Under an archive root its children are projects, which can have
+        any name: one called ``images`` is still watched, its own
+        ``images`` output still is not."""
+        root = tmp_path / "projects"
+        project = root / "images"
+        (project / "images").mkdir(parents=True)
+        (project / "s1.jsonl").write_text("{}\n", encoding="utf-8")
+        (project / "images" / "x.jsonl").write_text("{}\n", encoding="utf-8")
+        assert set(scan([root])) == {project / "s1.jsonl"}

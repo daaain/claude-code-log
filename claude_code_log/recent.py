@@ -634,11 +634,13 @@ def read_session(entries: Iterable[TranscriptEntry]) -> SessionSummary:
 
 
 #: A fingerprint of the cached entries a session's summary is read from:
-#: how many there are and the highest row id. Any insert (an appended
-#: entry, a rewritten file) moves the id; the session row's own count and
-#: last update would not do, since they skip attachments, and an
-#: attachment can end background work.
-_MemoKey = tuple[Optional[int], Optional[int]]
+#: the cache they are in (when it was created), how many there are and
+#: the highest row id. Any insert (an appended entry, a rewritten file)
+#: moves the id; the session row's own count and last update would not
+#: do, since they skip attachments, and an attachment can end background
+#: work. A cache rebuilt under a running watch numbers its rows from 1
+#: again, so without its creation the other two could repeat.
+_MemoKey = tuple[Optional[str], Optional[int], Optional[int]]
 
 
 class RecentMemo:
@@ -773,11 +775,15 @@ def _session_rows(
         # load_session_entries reads (the RecentMemo key): the session
         # row's own counts skip attachments, which can end background
         # work, and any insert moves MAX(id). Index-only, via
-        # idx_messages_project_session_ts.
+        # idx_messages_project_session_ts. cache_created names the cache
+        # they are counted in: one deleted and rebuilt under a running
+        # watch numbers its rows from 1 again, so the counts can repeat.
         return conn.execute(
             f"""SELECT s.session_id, s.summary, s.ai_title, s.first_timestamp,
                       s.last_timestamp, s.message_count, s.first_user_message,
                       s.cwd, p.project_path,
+                      (SELECT MIN(applied_at) FROM _schema_version)
+                        AS cache_created,
                       (SELECT COUNT(*) FROM messages m
                         WHERE m.project_id = s.project_id
                           AND m.session_id = s.session_id) AS entry_count,
@@ -918,7 +924,9 @@ def build_recent_payload(
 
             summary = (
                 memo.summary(
-                    session_id, (row["entry_count"], row["entry_max_id"]), read
+                    session_id,
+                    (row["cache_created"], row["entry_count"], row["entry_max_id"]),
+                    read,
                 )
                 if memo is not None
                 else read()

@@ -14,10 +14,11 @@ from typing import Any, Optional
 
 import pytest
 
+import claude_code_log.cache as cache_module
 import claude_code_log.recent as recent_module
 
 from claude_code_log.converter import load_transcript, process_projects_hierarchy
-from claude_code_log.cache import CacheManager
+from claude_code_log.cache import CacheManager, get_cache_db_path
 from claude_code_log.recent import (
     RECENT_DATA,
     RECENT_PAGE,
@@ -1231,6 +1232,41 @@ def test_a_memo_reuses_unchanged_sessions(
     grown = build_recent_payload(projects, now=NOW, memo=memo)
     assert loaded == ["bbbb2222-second"]
     assert grown["sessions"][0]["turnCount"] == 2
+
+
+def test_a_memo_does_not_outlive_its_cache(
+    two_sessions: tuple[Path, _Session, _Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache deleted and rebuilt under a running watch (`--clear-cache`)
+    numbers its rows from 1 again, so a session's entry count and highest
+    row id can repeat exactly. The memo key includes the cache's creation,
+    so nothing kept from the old cache is served from the new one."""
+    projects, _first, _second = two_sessions
+    db_path = get_cache_db_path(projects)
+
+    def rebuild() -> list[tuple[str, int, int]]:
+        for leftover in db_path.parent.glob(db_path.name + "*"):
+            if leftover.is_file():
+                leftover.unlink()
+        # Deleted here rather than by another process's --clear-cache, so
+        # forget that this process already migrated the file.
+        cache_module._migrated_db_paths.discard(str(db_path))
+        # Serial, so both rebuilds number the rows alike.
+        process_projects_hierarchy(projects, silent=True, jobs=1)
+        return [
+            (row["session_id"], row["entry_count"], row["entry_max_id"])
+            for row in recent_module._session_rows(db_path, "2000-01-01", 60)
+        ]
+
+    old_keys = rebuild()
+    assert len(old_keys) == 2
+    loaded = _count_loads(monkeypatch)
+    memo = RecentMemo()
+    build_recent_payload(projects, now=NOW, memo=memo)
+    assert rebuild() == old_keys, "the rebuild must repeat the rows' numbers"
+    loaded.clear()
+    build_recent_payload(projects, now=NOW, memo=memo)
+    assert sorted(loaded) == ["aaaa1111-first", "bbbb2222-second"]
 
 
 def test_a_hierarchy_pass_reuses_a_memo(
