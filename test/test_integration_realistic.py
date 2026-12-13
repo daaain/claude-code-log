@@ -198,6 +198,8 @@ class TestCopiesHoldNoEarlierOutput:
         shutil.copytree(REAL_PROJECTS_DIR / _STALE_PROJECT, project)
         for name in (
             "index.html",
+            "index.md",
+            "all-projects-summary.json",
             "search.html",
             "recent.html",
             "recent-data.js",
@@ -208,7 +210,13 @@ class TestCopiesHoldNoEarlierOutput:
         ):
             (source / name).parent.mkdir(parents=True, exist_ok=True)
             (source / name).write_bytes(_STALE)
-        for name in ("combined_transcripts.html", "cache/x.json", "images/x.png"):
+        for name in (
+            "combined_transcripts.html",
+            "combined_transcripts.md",
+            "combined_transcripts.json",
+            "cache/x.json",
+            "images/x.png",
+        ):
             (project / name).parent.mkdir(parents=True, exist_ok=True)
             (project / name).write_bytes(_STALE)
         return source
