@@ -43,6 +43,7 @@ from .cache_images import (
 from .factories import create_transcript_entry
 from .migrations.runner import (
     WAL_SIZE_LIMIT_BYTES,
+    SQLiteTooOldError,
     apply_write_pragmas,
     cache_busy_timeout,
     run_migrations,
@@ -834,13 +835,64 @@ def discard_database_files(db_path: Path) -> bool:
 
 
 # Process-level memo of cache DBs whose migrations have already been
-# checked. CacheManager is constructed per project (the TUI project
-# selector builds one per table row, on every resize), so without the
-# memo every instance re-pays the migration check: a connection plus
-# version-table and migration-directory reads, ~2ms each (issue #12).
-# The exists() guard in _init_database covers --clear-cache deleting
-# the DB file mid-process.
-_migrated_db_paths: set[str] = set()
+# checked: path -> the identity (device, inode) of the file they ran on.
+# CacheManager is constructed per project (the TUI project selector builds
+# one per table row, on every resize), so without the memo every instance
+# re-pays the migration check: a connection plus version-table and
+# migration-directory reads, ~2ms each (issue #12).
+#
+# A long-running process (`watch`, `serve --watch`) can outlive its cache
+# file, deleted by another process's --clear-cache. Its next pass used to
+# open the connection lease with a plain read-write connect, which
+# recreated the file empty before any manager looked, and the memo then
+# vouched for a file with no tables. So no connection but the migration
+# runner's ever creates the file (`connect_existing_cache`), the lease and
+# CacheManager check the memo before they open (`_open_connection(...,
+# migrate=True)`), and the memo is keyed on the file's identity as well
+# as its path.
+_migrated_db_paths: Dict[str, Tuple[int, int]] = {}
+
+
+def _file_identity(db_path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def connect_existing_cache(db_path: Path) -> sqlite3.Connection:
+    """A read-write connection to ``db_path``, which must exist.
+
+    ``mode=rw``: a plain connect creates a missing file, empty, and only
+    the migration runner may create the cache (see `_migrated_db_paths`).
+    Raises ``sqlite3.OperationalError`` when the file is missing. as_uri()
+    percent-encodes the (absolute) path, so URI mode is safe for paths with
+    spaces or query-ish characters.
+    """
+    return sqlite3.connect(
+        db_path.resolve().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=cache_busy_timeout(),
+    )
+
+
+def ensure_cache_schema(db_path: Path) -> None:
+    """Run the migrations on ``db_path`` unless this process already ran
+    them on this very file. Creates the database if it is missing."""
+    key = str(db_path)
+    identity = _file_identity(db_path)
+    if identity is not None and _migrated_db_paths.get(key) == identity:
+        return
+    run_migrations(db_path)
+    migrated = _file_identity(db_path)
+    if migrated is not None:
+        _migrated_db_paths[key] = migrated
+
+
+def forget_cache_schema(db_path: Path) -> None:
+    """Drop ``db_path`` from the memo, so its next open checks migrations."""
+    _migrated_db_paths.pop(str(db_path), None)
 
 
 # ========== Connection lifecycle ==========
@@ -962,6 +1014,7 @@ def _open_connection(
     *,
     read_only: bool,
     configure: Callable[[sqlite3.Connection], None],
+    migrate: bool = False,
 ) -> sqlite3.Connection:
     """Open a connection and run ``configure`` on it, closing it if that fails.
 
@@ -971,6 +1024,13 @@ def _open_connection(
     careful to avoid (Windows WinError 32). ``configure`` is a parameter
     rather than a fixed call so an instance can route through its own
     (patchable) ``_configure_connection`` hook.
+
+    A read-write open never creates the database. With ``migrate`` (the
+    connection lease, CacheManager) it first makes sure the file exists
+    with its schema (`ensure_cache_schema`); without (the best-effort WAL
+    and compaction helpers) a missing file is an ``sqlite3.Error`` like any
+    other, and no migration runs, so they keep working where the cache
+    can't (an SQLite too old for it, under ``serve --no-convert``).
     """
     if read_only:
         # as_uri() percent-encodes the (absolute) path, so URI mode is
@@ -980,8 +1040,17 @@ def _open_connection(
             uri=True,
             timeout=cache_busy_timeout(),
         )
+    elif migrate:
+        ensure_cache_schema(db_path)
+        try:
+            conn = connect_existing_cache(db_path)
+        except sqlite3.OperationalError:
+            # Deleted between the check and the open: build it again.
+            forget_cache_schema(db_path)
+            ensure_cache_schema(db_path)
+            conn = connect_existing_cache(db_path)
     else:
-        conn = sqlite3.connect(db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(db_path)
     try:
         configure(conn)
     except BaseException:
@@ -1049,8 +1118,12 @@ def connection_lease(
             db_path,
             read_only=read_only,
             configure=functools.partial(_configure_connection, read_only=read_only),
+            migrate=True,
         )
-    except sqlite3.DatabaseError:
+    except (sqlite3.DatabaseError, SQLiteTooOldError):
+        # No lease; the pass's own cache opens then fail the same way and
+        # each project converts without a cache. An SQLite lacking JSON1
+        # passes the CLI's version check and only fails at the migrations.
         yield
         return
     leases[key] = conn
@@ -1545,6 +1618,7 @@ class CacheManager:
             self.db_path,
             read_only=self._read_only,
             configure=self._configure_connection,
+            migrate=True,
         )
 
     def _leased_connection(self) -> Optional[sqlite3.Connection]:
@@ -2170,11 +2244,7 @@ class CacheManager:
 
     def _init_database(self) -> None:
         """Create schema if needed using migration runner."""
-        key = str(self.db_path)
-        if key in _migrated_db_paths and self.db_path.exists():
-            return
-        run_migrations(self.db_path)
-        _migrated_db_paths.add(key)
+        ensure_cache_schema(self.db_path)
 
     def _rebuild_corrupt_database(self, exc: sqlite3.DatabaseError) -> None:
         """Delete an unreadable cache database and build a fresh one.
@@ -2210,7 +2280,7 @@ class CacheManager:
             raise exc
         # The memo records "migrations already checked for this path", which
         # the file we just deleted is no longer evidence of.
-        _migrated_db_paths.discard(str(self.db_path))
+        forget_cache_schema(self.db_path)
         print("  Deleted it and rebuilding from scratch (this run will be slower).")
         self._init_database()
         self._ensure_project_exists()
@@ -4767,7 +4837,7 @@ def get_all_cached_projects(
     result: List[tuple[str, bool]] = []
 
     try:
-        conn = sqlite3.connect(actual_db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(actual_db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -4815,7 +4885,7 @@ def find_session_in_cache(
         return []
 
     try:
-        conn = sqlite3.connect(actual_db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(actual_db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(

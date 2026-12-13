@@ -15,7 +15,7 @@ import pytest
 from claude_code_log.cache import (
     CacheManager,
     SessionCacheData,
-    _migrated_db_paths,
+    forget_cache_schema,
     discard_database_files,
     is_corrupt_database_error,
 )
@@ -671,15 +671,18 @@ class TestConnectionCensus:
     # otherwise license any number.
     EXPECTED: ClassVar[dict[tuple[str, str], tuple[int, str]]] = {
         ("cache.py", "_open_connection"): (
-            2,
-            "read-only and read-write arms; both run `configure`, "
+            1,
+            "the read-only arm (the read-write one goes through "
+            "connect_existing_cache); both run `configure`, "
             "i.e. _configure_connection",
         ),
-        ("cache.py", "get_all_cached_projects"): (
+        ("cache.py", "connect_existing_cache"): (
             1,
-            "read-only: one SELECT, then close",
+            "the cache's one read-write connect (mode=rw: never creates the "
+            "file); every caller configures it: _open_connection runs "
+            "`configure`, _build_search_index applies apply_write_pragmas, "
+            "get_all_cached_projects and find_session_in_cache only SELECT",
         ),
-        ("cache.py", "find_session_in_cache"): (1, "read-only: one SELECT, then close"),
         ("migrations/runner.py", "run_migrations"): (
             1,
             "applies apply_write_pragmas",
@@ -693,7 +696,6 @@ class TestConnectionCensus:
             "in-memory JSON1 capability probe, not the cache: connects to "
             ":memory: before the migrations run",
         ),
-        ("cli.py", "_build_search_index"): (1, "applies apply_write_pragmas"),
         ("search.py", "fts5_available"): (
             1,
             "in-memory FTS5 capability probe, not the cache; connects to "
@@ -1528,7 +1530,7 @@ class TestCorruptDatabaseRecovery:
         # `_populate` left this path in the process-level "migrations already
         # checked" memo, which would skip the pending migration. Real runs meet
         # this across processes; drop the entry to stand in for a fresh one.
-        _migrated_db_paths.discard(str(isolated_db_path))
+        forget_cache_schema(isolated_db_path)
 
         cache_manager = CacheManager(
             isolated_cache_dir, "1.0.0", db_path=isolated_db_path
@@ -1747,7 +1749,7 @@ class TestConnectionLease:
         jsonl = proj / "s.jsonl"
         jsonl.write_text(json.dumps(sample_user_entry.model_dump()), encoding="utf-8")
         cm.save_cached_entries(jsonl, [sample_user_entry])
-        _migrated_db_paths.discard(str(db))
+        forget_cache_schema(db)
         size = db.stat().st_size
         with open(db, "r+b") as f:
             f.truncate(size // 4)
@@ -1781,7 +1783,7 @@ class TestConnectionLease:
         jsonl = proj / "s.jsonl"
         jsonl.write_text(json.dumps(sample_user_entry.model_dump()), encoding="utf-8")
         cm.save_cached_entries(jsonl, [sample_user_entry])
-        _migrated_db_paths.discard(str(db))
+        forget_cache_schema(db)
 
         raw = sqlite3.connect(db)
         raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
