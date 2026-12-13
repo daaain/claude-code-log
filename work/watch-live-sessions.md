@@ -1,6 +1,14 @@
 # `serve --watch` latency on a large archive — findings and plan
 
-Status: investigation done, nothing implemented. Follows PR #321
+Status (2026-12-13): track A landed with PR #321. Track B landed in
+another form: the scoped tick (B.6) as `watch.ScopedArchiveTicks`, for
+`watch --all-projects` and `serve --watch` alike, with the index timer (B.7)
+as `--index-interval` but no on-demand control; the live-session registry
+(B.4–5) was not needed once two-speed polling made the archive scan cheap,
+and the "Now Playing" follow-up became the recent sessions page. The
+September branches that implemented B are not kept.
+
+Originally: investigation done, nothing implemented. Follows PR #321
 ("Make watch ticks cheap"), whose measurements were taken on a 217-file
 archive with a few hundred entries per file. This note re-measures on
 cboos's Windows archive, which has a different shape, and finds two

@@ -159,6 +159,40 @@ def scan(roots: Iterable[Path]) -> dict[Path, FileStamp]:
     return stamps
 
 
+def changed_project_dirs(
+    changed: Iterable[Path], projects_root: Path
+) -> Optional[set[Path]]:
+    """Map changed files to the project directories that own them.
+
+    A project is an immediate child of ``projects_root``; anything deeper
+    — an agent sidecar, a ``subagents/`` transcript — belongs to the
+    child it sits under. The result is what an archive-wide watcher
+    hands to ``process_projects_hierarchy(only_projects=...)`` so a tick
+    converts the projects that changed instead of planning the whole
+    archive (work/watch-live-sessions.md).
+
+    Returns ``None`` when any path cannot be scoped that way — outside
+    the root entirely, or a file sitting at the archive root with no
+    project directory to own it. The caller should fall back to an
+    unscoped pass rather than risk dropping a change; scoping is an
+    optimisation, not a filter.
+
+    The dirs are *derived*, not checked against the filesystem: one may
+    have been deleted since the change was seen, and the scoped pass
+    treats a vanished project as a no-op.
+    """
+    dirs: set[Path] = set()
+    for path in changed:
+        try:
+            rel = path.relative_to(projects_root)
+        except ValueError:
+            return None
+        if len(rel.parts) < 2:
+            return None
+        dirs.add(projects_root / rel.parts[0])
+    return dirs
+
+
 @dataclass
 class WatchStats:
     """Counters worth surfacing when someone asks why nothing happened."""
@@ -175,6 +209,91 @@ class _Pending:
     paths: set[Path] = field(default_factory=set[Path])
     first_seen: float = 0.0
     last_seen: float = 0.0
+
+
+# How long an archive watch lets the index, search and recent pages' full
+# pass wait once something has changed (``--index-interval``).
+DEFAULT_INDEX_INTERVAL = 300.0
+
+
+class ScopedArchiveTicks:
+    """What an archive-wide watch converts on each tick.
+
+    ``watch --all-projects`` and ``serve --watch`` used to answer every
+    change with a full hierarchy pass: every project planned, the index,
+    search and recent pages rewritten, the search index caught up. On a
+    real 113-project archive that floor was 0.35 s of a 1.2 s tick, and
+    the rest is the project that changed. So a tick converts only the
+    projects that own the changed files (``scoped_pass``, with
+    ``changed_project_dirs``), and the full pass (``full_pass``) runs:
+
+    - at once when the shape of the archive changes: a session transcript
+      (``<project>/<session>.jsonl``) added or removed, or a change it
+      cannot attribute to a project; a sub-agent's transcript belongs to
+      its session and is not a new one;
+    - otherwise once ``index_interval`` seconds have passed since the last
+      full pass, if anything changed since (``on_idle``, which the engine
+      calls when nothing is pending).
+
+    ``index_interval <= 0`` runs the full pass on every change, as before.
+    The caller runs the first full pass (the catch-up before the loop)
+    itself, before building this.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        full_pass: Callable[[], None],
+        scoped_pass: Callable[[set[Path]], None],
+        index_interval: float = DEFAULT_INDEX_INTERVAL,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.root = root
+        self.full_pass = full_pass
+        self.scoped_pass = scoped_pass
+        self.index_interval = index_interval
+        self._clock = clock
+        self._last_full = clock()
+        self._dirty = False
+        self._sessions = self._session_files()
+
+    def _session_files(self) -> set[Path]:
+        return set(self.root.glob("*/*.jsonl"))
+
+    def _reshapes_the_archive(self, changed: Iterable[Path]) -> bool:
+        for path in changed:
+            if path.suffix != ".jsonl" or path.parent.parent != self.root:
+                continue  # not a session transcript
+            if path.exists() != (path in self._sessions):
+                return True
+        return False
+
+    def on_change(self, changed: set[Path]) -> None:
+        dirs = (
+            changed_project_dirs(changed, self.root)
+            if self.index_interval > 0
+            else None
+        )
+        if dirs is None or self._reshapes_the_archive(changed):
+            self._run_full_pass()
+            return
+        if dirs:
+            self.scoped_pass(dirs)
+            self._dirty = True
+
+    def on_idle(self) -> bool:
+        """Run the full pass if it is due; True if it ran."""
+        if self._dirty and self._clock() - self._last_full >= self.index_interval:
+            self._run_full_pass()
+            return True
+        return False
+
+    def _run_full_pass(self) -> None:
+        self.full_pass()
+        self._last_full = self._clock()
+        self._dirty = False
+        self._sessions = self._session_files()
 
 
 class WatchEngine:
@@ -197,6 +316,7 @@ class WatchEngine:
         max_latency: float = DEFAULT_MAX_LATENCY,
         clock: Callable[[], float] = time.monotonic,
         on_error: Optional[Callable[[BaseException], None]] = None,
+        on_idle: Optional[Callable[[], object]] = None,
     ) -> None:
         self.roots = [Path(r) for r in roots]
         self.on_change = on_change
@@ -205,6 +325,7 @@ class WatchEngine:
         self.max_latency = max_latency
         self._clock = clock
         self._on_error = on_error
+        self._on_idle = on_idle
         self.stats = WatchStats()
         self._stamps: dict[Path, FileStamp] = {}
         # Hot files, each with the engine time of its last change.
@@ -306,6 +427,11 @@ class WatchEngine:
             self._pending.last_seen = now
 
         if not self._pending.paths:
+            if self._on_idle is not None:
+                # Work that waits for a quiet moment (an archive watch's
+                # timed index pass): never while a change is pending, so
+                # it can't hold a conversion back.
+                self._guarded(self._on_idle)
             return None
 
         quiet_enough = now - self._pending.last_seen >= self.quiet_period
@@ -316,8 +442,13 @@ class WatchEngine:
         delivered = self._pending.paths
         self._pending = _Pending()
         self.stats.conversions += 1
+        self._guarded(lambda: self.on_change(set(delivered)))
+        return set(delivered)
+
+    def _guarded(self, work: Callable[[], object]) -> None:
+        """Run a callback, reporting rather than raising its failure."""
         try:
-            self.on_change(set(delivered))
+            work()
         except (KeyboardInterrupt, SystemExit):
             # Asking the watch to stop is not a conversion failing. The
             # `watch` command runs this loop on the main thread, so a
@@ -335,7 +466,6 @@ class WatchEngine:
             if self._on_error is None:
                 raise
             self._on_error(exc)
-        return set(delivered)
 
     # ---- the loop -------------------------------------------------------
 

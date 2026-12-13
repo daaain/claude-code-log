@@ -6,6 +6,7 @@ the wiring actually converts.
 """
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -167,7 +168,8 @@ class TestWatchCommand:
         keeps the worker processes; a tick renders inline, since spawning
         workers to re-render a session file or two costs more CPU than it
         saves wall time. Either way one recent-sessions memo serves the
-        whole watch."""
+        whole watch. An archive watch's tick converts only the project that
+        changed, with the watch's entry store (watch.ScopedArchiveTicks)."""
         projects = tmp_path / "projects"
         proj = projects / "-tmp-demo"
         proj.mkdir(parents=True)
@@ -184,8 +186,8 @@ class TestWatchCommand:
             return proj
 
         def run_twice(engine, stop=None):
-            engine.on_change(set())
-            engine.on_change(set())
+            engine.on_change({proj / f"{sid}.jsonl"})
+            engine.on_change({proj / f"{sid}.jsonl"})
 
         if all_projects:
             monkeypatch.setattr(cli_mod, "process_projects_hierarchy", spy)
@@ -204,6 +206,47 @@ class TestWatchCommand:
             memos = [call["recent_memo"] for call in calls]
             assert memos[0] is not None
             assert all(m is memos[0] for m in memos)
+            assert [call["only_projects"] for call in calls] == [None, {proj}, {proj}]
+            stores = [call["entry_store"] for call in calls]
+            assert stores[1] is not None and stores[2] is stores[1]
+
+    @pytest.mark.parametrize(
+        "extra",
+        [["--index-interval", "0"], ["--output", "OUT"]],
+        ids=["zero", "output"],
+    )
+    def test_an_archive_watch_can_still_run_full_passes(
+        self, tmp_path: Path, monkeypatch, extra: list[str]
+    ) -> None:
+        """--index-interval 0 asks for the index on every change; with
+        --output the recent page's links are the full pass's to make."""
+        projects = tmp_path / "projects"
+        proj = projects / "-tmp-demo"
+        proj.mkdir(parents=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        (proj / f"{sid}.jsonl").write_text(_entry("u0", "hello", sid), encoding="utf-8")
+        extra = [str(tmp_path / "out") if arg == "OUT" else arg for arg in extra]
+
+        import claude_code_log.cli as cli_mod
+        import claude_code_log.watch as watch_mod
+
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            cli_mod, "process_projects_hierarchy", lambda *_a, **kw: calls.append(kw)
+        )
+        monkeypatch.setattr(
+            watch_mod.WatchEngine,
+            "run",
+            lambda engine, stop=None: engine.on_change({proj / f"{sid}.jsonl"}),
+        )
+        result = CliRunner().invoke(
+            main,
+            ["watch", str(projects), "--all-projects", "--projects-dir", str(projects)]
+            + extra,
+        )
+
+        assert result.exit_code == 0, result.output
+        assert [call["only_projects"] for call in calls] == [None, None]
 
     @pytest.mark.parametrize(("combined", "pages"), [("yes", True), ("only", False)])
     def test_the_refresh_links_rows_only_to_pages_it_writes(
@@ -397,8 +440,8 @@ class TestServeWatch:
             return proj
 
         def tick_twice(engine, stop):
-            engine.on_change(set())
-            engine.on_change(set())
+            engine.on_change({proj / f"{_sid}.jsonl"})
+            engine.on_change({proj / f"{_sid}.jsonl"})
             thread = threading.Thread(target=lambda: None)
             thread.start()
             return thread
@@ -416,6 +459,7 @@ class TestServeWatch:
         ]
         memos = [call.get("recent_memo") for call in calls[1:]]
         assert memos[0] is not None and memos[1] is memos[0]
+        assert [call.get("only_projects") for call in calls] == [None, {proj}, {proj}]
 
     def test_without_the_flag_no_engine_runs(self, tmp_path: Path, monkeypatch) -> None:
         projects, _proj, _sid = self._project(tmp_path)
@@ -516,3 +560,127 @@ class TestServeAllowHost:
         result, _ = self._invoke(tmp_path, ["--allow-host", value], monkeypatch)
         assert result.exit_code == 2
         assert "hostname" in result.output
+
+
+class TestArchiveWatchEndToEnd:
+    """`watch --all-projects` with real conversions: a tick rewrites the
+    changed session's page and the recent page's data, not the index; a
+    new session, or the timer, brings the index up to date."""
+
+    def test_a_tick_converts_the_project_and_leaves_the_index(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import claude_code_log.watch as watch_mod
+
+        projects = tmp_path / "projects"
+        proj = projects / "-tmp-demo"
+        proj.mkdir(parents=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        session = proj / f"{sid}.jsonl"
+        session.write_text(_entry("u0", "hello", sid), encoding="utf-8")
+        index = projects / "index.html"
+        page = proj / f"session-{sid}.html"
+        seen: dict[str, object] = {}
+
+        def run(engine, stop=None):
+            with session.open("a", encoding="utf-8") as f:
+                f.write(
+                    _entry("u1", "a later prompt", sid).replace(
+                        '"parentUuid": null', '"parentUuid": "u0"'
+                    )
+                )
+            before = index.read_text(encoding="utf-8")
+            engine.on_change({session})
+            seen["page"] = page.read_text(encoding="utf-8")
+            seen["index_unchanged"] = index.read_text(encoding="utf-8") == before
+
+            sid2 = "22222222-3333-4444-5555-666666666666"
+            (proj / f"{sid2}.jsonl").write_text(
+                _entry("v0", "a new session", sid2), encoding="utf-8"
+            )
+            engine.on_change({proj / f"{sid2}.jsonl"})
+            seen["index_has_new"] = sid2 in index.read_text(encoding="utf-8")
+
+        monkeypatch.setattr(watch_mod.WatchEngine, "run", run)
+        result = CliRunner().invoke(
+            main,
+            ["watch", str(projects), "--all-projects", "--projects-dir", str(projects)],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "a later prompt" in str(seen["page"])
+        assert seen["index_unchanged"] is True
+        assert seen["index_has_new"] is True
+
+    def test_the_timer_refreshes_the_index_after_a_scoped_tick(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import claude_code_log.watch as watch_mod
+
+        projects = tmp_path / "projects"
+        proj = projects / "-tmp-demo"
+        proj.mkdir(parents=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        session = proj / f"{sid}.jsonl"
+        session.write_text(_entry("u0", "hello", sid), encoding="utf-8")
+        index = projects / "index.html"
+        stamps: list[int] = []
+
+        def run(engine, stop=None):
+            with session.open("a", encoding="utf-8") as f:
+                f.write(
+                    _entry("u1", "more", sid).replace(
+                        '"parentUuid": null', '"parentUuid": "u0"'
+                    )
+                )
+            engine.on_change({session})
+            stamps.append(index.stat().st_mtime_ns)
+            engine._on_idle()  # not due: the interval is an hour
+            stamps.append(index.stat().st_mtime_ns)
+
+        monkeypatch.setattr(watch_mod.WatchEngine, "run", run)
+        result = CliRunner().invoke(
+            main,
+            [
+                "watch",
+                str(projects),
+                "--all-projects",
+                "--projects-dir",
+                str(projects),
+                "--index-interval",
+                "3600",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert stamps[0] == stamps[1]
+
+        stamps.clear()
+
+        def run_due(engine, stop=None):
+            with session.open("a", encoding="utf-8") as f:
+                f.write(
+                    _entry("u2", "even more", sid).replace(
+                        '"parentUuid": null', '"parentUuid": "u1"'
+                    )
+                )
+            engine.on_change({session})
+            stamps.append(index.stat().st_mtime_ns)
+            time.sleep(0.02)
+            engine._on_idle()  # due: the interval has passed
+            stamps.append(index.stat().st_mtime_ns)
+
+        monkeypatch.setattr(watch_mod.WatchEngine, "run", run_due)
+        result = CliRunner().invoke(
+            main,
+            [
+                "watch",
+                str(projects),
+                "--all-projects",
+                "--projects-dir",
+                str(projects),
+                "--index-interval",
+                "0.01",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert stamps[1] > stamps[0]

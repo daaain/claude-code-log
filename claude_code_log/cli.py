@@ -17,9 +17,11 @@ import click
 from git import Repo, InvalidGitRepositoryError
 
 from .watch import (
+    DEFAULT_INDEX_INTERVAL,
     DEFAULT_MAX_LATENCY,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_QUIET_PERIOD,
+    ScopedArchiveTicks,
 )
 from .converter import (
     RegenerationReport,
@@ -104,6 +106,24 @@ def _show_temp_projects_option(func: Any) -> Any:
             "'Temporary directories' group at the end and the recent "
             "sessions page leaves their sessions out. They are converted "
             f"either way. Also ${SHOW_TEMP_PROJECTS_ENV_VAR}=1."
+        ),
+    )(func)
+
+
+# `--index-interval` is shared by `watch` and `serve`: both watch a whole
+# archive (`watch --all-projects`, `serve --watch`) the same way.
+def _index_interval_option(func: Any) -> Any:
+    return click.option(
+        "--index-interval",
+        type=float,
+        default=DEFAULT_INDEX_INTERVAL,
+        show_default=True,
+        help=(
+            "Watching a whole archive, convert only the projects that "
+            "changed, and refresh the index and search pages at most this "
+            "often (seconds) while sessions change; a new or deleted "
+            "session refreshes them at once, and the recent sessions page "
+            "follows every change. 0 refreshes them on every change."
         ),
     )(func)
 
@@ -2441,6 +2461,7 @@ def _split_allow_hosts(
         "changes, in the background. Reload a page to see new messages."
     ),
 )
+@_index_interval_option
 @_theme_option
 @_show_temp_projects_option
 @click.option(
@@ -2484,6 +2505,7 @@ def serve(
     show_temp_projects: bool,
     jobs: Optional[int],
     allow_hosts: tuple[str, ...],
+    index_interval: float,
 ) -> None:
     """Serve the projects directory over loopback, with full-archive search.
 
@@ -2586,7 +2608,7 @@ def serve(
         # of a second. The refresh before serving keeps the fan-out.
         tick_jobs = jobs if jobs is not None else 1
 
-        def reconvert(_changed: set[Path]) -> None:
+        def hierarchy_pass(only_projects: Optional[set[Path]] = None) -> None:
             # The server never renders. It re-runs the ordinary conversion
             # and lets the pages on disk stay canonical, so a page served
             # over http and the same file opened from file:// can never
@@ -2610,12 +2632,41 @@ def serve(
                 jobs=tick_jobs,
                 show_temp_projects=show_temp_projects,
                 recent_memo=serve_memo,
+                only_projects=only_projects,
             )
+
+        def scoped_pass(project_dirs: set[Path]) -> None:
+            from . import recent
+
+            hierarchy_pass(project_dirs)
+            # The full pass writes the recent page; a scoped one leaves it
+            # to us, as for `watch`.
+            try:
+                recent.write_recent_data(
+                    projects_path,
+                    projects_path,
+                    memo=serve_memo,
+                    show_temp_projects=show_temp_projects,
+                )
+            except Exception as exc:
+                click.echo(f"  recent sessions not refreshed: {exc!r}", err=True)
+
+        # A tick converts only the projects that changed; the index, search
+        # and recent pages follow every few minutes or when a session
+        # appears or goes (watch.ScopedArchiveTicks), as under `watch`.
+        ticks = ScopedArchiveTicks(
+            projects_path,
+            full_pass=hierarchy_pass,
+            scoped_pass=scoped_pass,
+            index_interval=index_interval,
+        )
 
         def report(exc: BaseException) -> None:
             click.echo(f"  watch: conversion failed: {exc!r}", err=True)
 
-        engine = WatchEngine([projects_path], reconvert, on_error=report)
+        engine = WatchEngine(
+            [projects_path], ticks.on_change, on_error=report, on_idle=ticks.on_idle
+        )
         # Prime before starting the thread so the baseline is taken at a
         # known moment rather than whenever the thread gets scheduled.
         engine.prime()
@@ -2835,6 +2886,7 @@ def _build_search_index(
         "still surfaces instead of starving behind the quiet period."
     ),
 )
+@_index_interval_option
 @_theme_option
 @_show_temp_projects_option
 @click.option("--debug", is_flag=True, default=False, help="Show full tracebacks.")
@@ -2848,6 +2900,7 @@ def watch(
     interval: float,
     quiet_period: float,
     max_latency: float,
+    index_interval: float,
     theme: Optional[str],
     show_temp_projects: bool,
     debug: bool,
@@ -2888,12 +2941,12 @@ def watch(
     # One store for the whole watch, not one per tick: it lets each tick
     # resume its parse from the bytes the previous tick already read,
     # instead of re-reading a growing session's whole history every time
-    # a line lands (entry_store.py, work/watch-mode.md Fix B). Only the
-    # single-project path takes one — `--all-projects` re-converts a
-    # hierarchy and has no single growing file to follow.
+    # a line lands (entry_store.py, work/watch-mode.md Fix B). An
+    # `--all-projects` tick converts only the projects that changed, inline
+    # (watch.ScopedArchiveTicks), which is the path a store reaches.
     from .entry_store import ParsedEntryStore, entry_store_enabled
 
-    store = ParsedEntryStore() if (entry_store_enabled() and not all_projects) else None
+    store = ParsedEntryStore() if entry_store_enabled() else None
     # Likewise one memo of recent-session summaries for the whole watch:
     # each tick rewrites recent-data.js, re-reading only the sessions that
     # changed since the last (recent.RecentMemo).
@@ -2904,17 +2957,18 @@ def watch(
     def refresh_recent() -> None:
         """Keep the recent-sessions page's data current.
 
-        A one-project watch never rewrites the index, so the archive's
-        ``recent.html`` would freeze at the last full run. Its data file
-        is cheap to rebuild (one cache query, plus the entries of the
-        recent sessions that changed since the last tick: ``recent_memo``
-        keeps the rest), so it is rewritten after every tick — but only in the
-        default layout, where the page sits next to the projects and the
-        watched project's cache is the archive's.
+        A one-project watch never rewrites the index, and an archive watch
+        rewrites it only every few minutes, so the archive's ``recent.html``
+        would lag. Its data file is cheap to rebuild (one cache query, plus
+        the entries of the recent sessions that changed since the last tick:
+        ``recent_memo`` keeps the rest), so it is rewritten after every tick
+        — but only in the default layout, where the page sits next to the
+        projects and the watched project's cache is the archive's.
         """
         if output is not None or output_format != "html":
             return
-        if root.parent.resolve() != projects_path.resolve():
+        archive = root if all_projects else root.parent
+        if archive.resolve() != projects_path.resolve():
             return
         from . import recent
 
@@ -2929,7 +2983,44 @@ def watch(
         except Exception as exc:
             click.echo(f"  recent sessions not refreshed: {exc!r}", err=True)
 
-    def convert(_changed: set[Path], *, catch_up: bool = False) -> None:
+    def hierarchy_pass(
+        *, jobs: Optional[int] = 1, only_projects: Optional[set[Path]] = None
+    ) -> None:
+        process_projects_hierarchy(
+            root,
+            silent=True,
+            output_format=fmt,
+            output_dir=output,
+            write_combined=write_combined,
+            generate_individual_sessions=individual,
+            theme=resolved_theme,
+            show_temp_projects=show_temp_projects,
+            jobs=jobs,
+            entry_store=store,
+            recent_memo=recent_memo,
+            only_projects=only_projects,
+        )
+
+    def scoped_pass(project_dirs: set[Path]) -> None:
+        hierarchy_pass(only_projects=project_dirs)
+        refresh_recent()
+
+    # An archive watch converts only the projects a tick changed, and
+    # rewrites the index, search and recent pages every few minutes or when
+    # a session appears or goes (watch.ScopedArchiveTicks). Not with
+    # --output: there the recent page's links are the full pass's to make.
+    ticks = (
+        ScopedArchiveTicks(
+            root,
+            full_pass=hierarchy_pass,
+            scoped_pass=scoped_pass,
+            index_interval=index_interval if output is None else 0,
+        )
+        if all_projects
+        else None
+    )
+
+    def convert(changed: set[Path], *, catch_up: bool = False) -> None:
         """Convert what is stale. Only the ``catch_up`` before the loop,
         which may find a lot to do, fans out over worker processes; a tick
         renders inline. A tick's work is a session file or two, and the
@@ -2938,19 +3029,11 @@ def watch(
         on battery, the wrong trade for a loop that runs all day."""
         started = time.monotonic()
         jobs = None if catch_up else 1
-        if all_projects:
-            process_projects_hierarchy(
-                root,
-                silent=True,
-                output_format=fmt,
-                output_dir=output,
-                write_combined=write_combined,
-                generate_individual_sessions=individual,
-                theme=resolved_theme,
-                show_temp_projects=show_temp_projects,
-                jobs=jobs,
-                recent_memo=recent_memo,
-            )
+        if ticks is not None:
+            if catch_up:
+                hierarchy_pass(jobs=None)
+            else:
+                ticks.on_change(changed)
         else:
             convert_jsonl_to(
                 fmt,
@@ -2977,6 +3060,14 @@ def watch(
             traceback.print_exc()
         click.echo(f"  conversion failed: {exc!r}", err=True)
 
+    def idle() -> None:
+        started = time.monotonic()
+        if ticks is not None and ticks.on_idle():
+            click.echo(
+                f"  {time.strftime('%H:%M:%S')}  index refreshed in "
+                f"{time.monotonic() - started:.2f}s"
+            )
+
     engine = WatchEngine(
         [root],
         convert,
@@ -2984,6 +3075,7 @@ def watch(
         quiet_period=quiet_period,
         max_latency=max_latency,
         on_error=report,
+        on_idle=idle,
     )
 
     click.echo(f"Watching {root}")
