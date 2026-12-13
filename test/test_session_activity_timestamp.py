@@ -11,9 +11,12 @@ index, whenever a plugin was installed.
 
 So only user, assistant and queue-operation entries (the ones the
 renderer's session navigation already counts) set a session's
-``last_timestamp`` and a project's ``latest_timestamp``; a session with
-no conversation at all falls back to its newest entry. The entries
-themselves still render.
+``last_timestamp`` and a project's ``latest_timestamp``, less a
+compaction's summary: Claude Code compacts idle sessions too, and the
+summary is not cached until the next reply writes it, so counting it
+restarted the recents page's prompt-cache countdown on an inert
+session. A session with no conversation at all falls back to its newest
+entry. The entries themselves still render.
 """
 
 from __future__ import annotations
@@ -33,8 +36,8 @@ from claude_code_log.converter import (
     compute_session_data,
     process_projects_hierarchy,
 )
-from claude_code_log.models import TranscriptEntry
-from claude_code_log.models import RenderingDepth
+from claude_code_log.factories import COMPACTED_SUMMARY_PREFIX
+from claude_code_log.models import RenderingDepth, TranscriptEntry
 from claude_code_log.renderer import _collect_session_info, _filter_messages
 
 _ENTRY = TypeAdapter(TranscriptEntry)
@@ -145,6 +148,23 @@ def test_an_entry_that_reports_on_a_session_does_not_move_its_last_activity(
     # conversation; the cache now agrees with it.
     sessions, _order, _shown = _collect_session_info(_filter_messages(messages), {})
     assert sessions[_SID]["last_timestamp"] == DAY_1_REPLY
+
+
+def test_a_compaction_summary_is_not_activity() -> None:
+    """Claude Code compacting a session after its last turn writes a
+    ``compact_boundary`` and the summary as a user entry; neither moves
+    the session's last activity, though the summary is a user entry."""
+    boundary = _system("c1", "a1", DAY_3, "compact_boundary", "Conversation compacted")
+    summary = _user("c2", "c1", DAY_3, f"{COMPACTED_SUMMARY_PREFIX}. Summary: ...")
+    summary["isCompactSummary"] = True
+    messages = _parse([*_conversation(), boundary, summary])
+    assert compute_session_data(messages)[_SID].last_timestamp == DAY_1_REPLY
+    assert compute_project_aggregates(messages)["latest_timestamp"] == DAY_1_REPLY
+
+    # The next reply, on day 3, is activity again.
+    reply = _assistant("c3", "c2", "2026-12-13T16:30:00.000Z")
+    messages = _parse([*_conversation(), boundary, summary, reply])
+    assert compute_session_data(messages)[_SID].last_timestamp == reply["timestamp"]
 
 
 def test_a_message_queued_while_a_turn_ran_is_activity() -> None:
@@ -356,7 +376,9 @@ def test_migration_020_agrees_with_compute_session_data(
     ``compute_project_aggregates`` apply: over fixtures with sub-agents
     (sidechain and agent files), teammates, queued messages, system
     entries and the real-project samples, it gives every session and
-    project the value a refresh wrote, to the second."""
+    project the value a refresh wrote, to the second. (It cannot see a
+    compaction's summary, whose text is compressed in the cache; none of
+    these sessions ends on one.)"""
     from claude_code_log.migrations.runner import run_migrations
 
     data = Path(__file__).parent / "test_data"

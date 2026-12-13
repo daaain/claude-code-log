@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from .render_pool import RenderPool
 
 from .utils import (
-    ACTIVITY_ENTRY_TYPES,
     date_window_label,
     DEFAULT_THEME,
     output_theme,
@@ -43,6 +42,7 @@ from .utils import (
     collect_trunk_session_ids,
     format_timestamp_range,
     get_parent_session_id,
+    is_activity_entry,
     get_project_display_name,
     is_agent_session,
     parse_date_bounds,
@@ -2522,7 +2522,7 @@ def compute_session_data(
     seen_request_ids: set[str] = set()
     # Each session's newest activity entry: it replaces the newest-entry
     # ``last_timestamp`` at the end, so only a session without any
-    # activity keeps that (ACTIVITY_ENTRY_TYPES).
+    # activity keeps that (is_activity_entry).
     last_activity: Dict[str, str] = {}
 
     for message in messages:
@@ -2560,7 +2560,7 @@ def compute_session_data(
         # The latest, not the last: the order is the DAG's, not the clock's.
         if current_timestamp > cache.last_timestamp:
             cache.last_timestamp = current_timestamp
-        if message.type in ACTIVITY_ENTRY_TYPES and current_timestamp > (
+        if is_activity_entry(message) and current_timestamp > (
             last_activity.get(session_id, "")
         ):
             last_activity[session_id] = current_timestamp
@@ -2698,7 +2698,7 @@ def compute_project_aggregates(messages: List[TranscriptEntry]) -> Dict[str, Any
 
     ``latest_timestamp`` is the project's last activity, by the rule
     ``compute_session_data`` applies to its sessions: the newest
-    ``ACTIVITY_ENTRY_TYPES`` entry, else the newest entry.
+    ``is_activity_entry`` entry, else the newest entry.
     """
     total_input_tokens = 0
     total_output_tokens = 0
@@ -2717,7 +2717,7 @@ def compute_project_aggregates(messages: List[TranscriptEntry]) -> Dict[str, Any
                     latest_timestamp = ts
                 if not earliest_timestamp or ts < earliest_timestamp:
                     earliest_timestamp = ts
-                if message.type in ACTIVITY_ENTRY_TYPES and ts > latest_activity:
+                if is_activity_entry(message) and ts > latest_activity:
                     latest_activity = ts
 
         if message.type == "assistant" and hasattr(message, "message"):
@@ -5007,7 +5007,7 @@ def _incremental_cache_refresh(
                     earliest = ts
                 if ts > latest_any:
                     latest_any = ts
-                if e.type in ACTIVITY_ENTRY_TYPES and ts > latest_activity:
+                if is_activity_entry(e) and ts > latest_activity:
                     latest_activity = ts
         if latest_activity > latest:
             latest = latest_activity
