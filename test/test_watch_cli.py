@@ -648,6 +648,41 @@ class TestArchiveWatchEndToEnd:
         assert seen["index_unchanged"] is True
         assert seen["index_has_new"] is True
 
+    def test_a_project_added_while_watching_is_indexed(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A project created after the watch started: its first transcript
+        is a new session, which runs the full pass (not a scoped one), so it
+        is converted and reaches the index at once."""
+        import claude_code_log.watch as watch_mod
+
+        projects = tmp_path / "projects"
+        proj = projects / "-tmp-demo"
+        proj.mkdir(parents=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        (proj / f"{sid}.jsonl").write_text(_entry("u0", "hello", sid), encoding="utf-8")
+        seen: dict[str, bool] = {}
+
+        def run(engine, stop=None):
+            added = projects / "-tmp-added-later"
+            added.mkdir()
+            sid2 = "33333333-4444-5555-6666-777777777777"
+            transcript = added / f"{sid2}.jsonl"
+            transcript.write_text(_entry("w0", "a new project", sid2), encoding="utf-8")
+            engine.on_change({transcript})
+            index = (projects / "index.html").read_text(encoding="utf-8")
+            seen["indexed"] = "added-later" in index
+            seen["page"] = (added / f"session-{sid2}.html").exists()
+
+        monkeypatch.setattr(watch_mod.WatchEngine, "run", run)
+        result = CliRunner().invoke(
+            main,
+            ["watch", str(projects), "--all-projects", "--projects-dir", str(projects)],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert seen == {"indexed": True, "page": True}
+
     def test_a_tick_within_the_interval_leaves_the_index_for_the_timer(
         self, tmp_path: Path, monkeypatch
     ) -> None:
