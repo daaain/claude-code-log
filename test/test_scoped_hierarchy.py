@@ -121,3 +121,27 @@ class TestScopedPass:
         projects.mkdir()
 
         process_projects_hierarchy(projects, only_projects=[])
+
+    def test_it_does_not_list_the_archive(self, tmp_path: Path, monkeypatch) -> None:
+        """The watcher already knows which projects changed, so a scoped
+        pass goes straight to them: listing every project directory (and
+        its transcripts) is the O(archive) work it exists to skip."""
+        projects, proj_a, _proj_b = _archive(tmp_path)
+        process_projects_hierarchy(projects)
+        with open(proj_a / f"{SID_A}.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(_entry("a1", "alpha grew a message", SID_A))
+
+        listed: list[Path] = []
+        real_iterdir = Path.iterdir
+
+        def spy(self: Path):
+            listed.append(self)
+            return real_iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", spy)
+        process_projects_hierarchy(projects, only_projects={proj_a})
+
+        assert projects not in listed
+        assert "alpha grew a message" in (proj_a / f"session-{SID_A}.html").read_text(
+            encoding="utf-8"
+        )

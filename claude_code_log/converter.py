@@ -7465,18 +7465,20 @@ def _process_projects_hierarchy(
     if not projects_path.exists():
         raise FileNotFoundError(f"Projects path not found: {projects_path}")
 
-    # Find all project directories (those with JSONL files)
-    project_dirs: list[Path] = []
-    for child in projects_path.iterdir():
-        if child.is_dir() and list(child.glob("*.jsonl")):
-            project_dirs.append(child)
-
-    # A scoped pass converts just the named projects. Matched by name: the
+    # Find all project directories (those with JSONL files). A scoped pass
+    # goes straight to the named projects: the watcher already knows which
+    # changed, so listing every project directory and its transcripts is
+    # the O(archive) work it exists to skip. Matched by name, since the
     # callers hand back children of `projects_path`
-    # (`watch.changed_project_dirs`), so a name is identity here.
-    if only_projects is not None:
-        wanted = {p.name for p in only_projects}
-        project_dirs = [d for d in project_dirs if d.name in wanted]
+    # (`watch.changed_project_dirs`); one that vanished is skipped.
+    candidates = (
+        sorted(projects_path / p.name for p in only_projects)
+        if only_projects is not None
+        else projects_path.iterdir()
+    )
+    project_dirs: list[Path] = [
+        child for child in candidates if child.is_dir() and any(child.glob("*.jsonl"))
+    ]
 
     # Find archived projects (projects in cache but without JSONL files).
     # A scoped pass skips them: they have no source files, so they cannot
