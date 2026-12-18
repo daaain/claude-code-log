@@ -1339,7 +1339,9 @@ regardless of cores or RAM — a 16-core Mac measured the whole fan-out on
 `SC_AVPHYS_PAGES`: `_darwin_available_bytes` shells out to `vm_stat`
 (present on every macOS, no dependency) and counts free + inactive +
 speculative + purgeable pages, since excluding the cheaply reclaimable
-ones reports a busy Mac as having almost nothing free. Windows has no
+ones reports a busy Mac as having almost nothing free. A reading stands
+for two seconds (`VM_STAT_REUSE_SECONDS`): a watch tick asks up to three
+times within one, and each ask forked a process. Windows has no
 `/proc` and no `os.sysconf` at all: `_windows_available_bytes` reads
 `ullAvailPhys` from `GlobalMemoryStatusEx` via `ctypes`. Every probe
 returns None rather than raising, so an unreadable platform stays
