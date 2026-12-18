@@ -805,3 +805,37 @@ class TestIncrementalCost:
             "sess-b": whole["sess-b"],
         }
         assert manager.get_session_file_map([]) == {}
+
+    def test_a_silent_conversion_does_not_scan_sub_agent_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The sub-agent scan only names parents an orphan warning should
+        not be raised for, and a silent conversion raises none: reading
+        every sub-agent file for it was a fifth of a watch tick on a
+        session with many sub-agents."""
+        scans: list[bool] = []
+        real = converter._scan_sidechain_uuids  # pyright: ignore[reportPrivateUsage]
+
+        def spy(*args: Any, **kwargs: Any) -> set[str]:
+            scans.append(True)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(converter, "_scan_sidechain_uuids", spy)
+        project = _base_project(tmp_path / "p")
+        _convert(project)  # the full load
+        _write_jsonl(
+            project / "sess-d.jsonl",
+            _make_session("sess-d", "2025-07-04T10:00:00.000Z", 5),
+        )
+        results = _spy_incremental(monkeypatch)
+        _convert(project)  # the refresh's closure load and the scoped render
+
+        assert results == [True]
+        assert scans == []
+
+        _write_jsonl(
+            project / "sess-e.jsonl",
+            _make_session("sess-e", "2025-07-05T10:00:00.000Z", 5),
+        )
+        convert_jsonl_to("html", project, silent=False, page_size=PAGE_SIZE)
+        assert scans, "a conversion that warns still names sub-agent parents"

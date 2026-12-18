@@ -1465,8 +1465,11 @@ def load_directory_transcripts(
     _integrate_agent_entries(all_messages)
 
     # Collect UUIDs from unloaded subagent files (e.g. aprompt_suggestion
-    # agents never referenced via agentId) to suppress orphan warnings
-    unloaded_sidechain_uuids = _scan_sidechain_uuids(directory_path)
+    # agents never referenced via agentId) to suppress orphan warnings.
+    # A silent load raises none, so it skips reading those files.
+    unloaded_sidechain_uuids = (
+        set() if silent else _scan_sidechain_uuids(directory_path)
+    )
 
     # Build DAG and traverse (entries grouped by session, depth-first).
     # Cycle / multi-root / orphan warnings are suppressed under silent
@@ -1836,8 +1839,13 @@ def _load_sessions_partial(
     # set (dropped dedup losers whose winner isn't loaded, cross-session
     # attachment points) plus the loaded sessions' own unreferenced
     # subagent files. Over-suppression only quiets a warning; it never
-    # changes output.
-    suppression = _scan_sidechain_uuids(directory_path, [f.stem for f in trunk_files])
+    # changes output — and a silent load raises none, so it skips
+    # reading every sub-agent file of the loaded sessions.
+    suppression = (
+        set()
+        if silent
+        else _scan_sidechain_uuids(directory_path, [f.stem for f in trunk_files])
+    )
     suppression |= dropped_uuids - surviving_uuids
     suppression |= {
         attachment
