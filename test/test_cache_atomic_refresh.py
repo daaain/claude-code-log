@@ -578,6 +578,9 @@ def test_reads_inside_a_scope_see_the_spooled_rows(project: Path) -> None:
         assert owners["sess-gamma-u0"] == {("sess-gamma", "user")}
         assert owners["sess-alpha-u1"] == {("sess-alpha", "user")}
         assert manager.get_session_file_map()["sess-gamma"] == {"sess-gamma.jsonl"}
+        assert manager.get_session_file_map(["sess-gamma"]) == {
+            "sess-gamma": {"sess-gamma.jsonl"}
+        }
         assert manager.is_file_cached(alpha) and manager.is_file_cached(gamma)
         loaded = manager.load_cached_entries(gamma)
         assert loaded is not None and len(loaded) == 2

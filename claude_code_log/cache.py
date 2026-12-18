@@ -19,6 +19,7 @@ from typing import (
     Callable,
     Dict,
     Generator,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -3217,7 +3218,9 @@ class CacheManager:
             parents=parents, junctions=junctions, dedup_winners=dedup_winners
         )
 
-    def get_session_file_map(self) -> Dict[str, set[str]]:
+    def get_session_file_map(
+        self, session_ids: Optional[Iterable[str]] = None
+    ) -> Dict[str, set[str]]:
         """``{session_id: {file_name, ...}}`` from the cached messages table.
 
         Which source files hold each session's entries. Usually 1:1 with
@@ -3230,19 +3233,36 @@ class CacheManager:
         Entries with a NULL session_id (summaries) are skipped; agent
         file rows are included and it is the caller's business to know
         that ``agent-*`` files load via trunk-file recursion.
+
+        ``session_ids`` limits the map to those sessions. Every caller in
+        a conversion asks about a handful (the stale ones, a refresh's
+        closure), and the whole map walks every row in the project: on a
+        93k-row project 9 ms, and 33 ms through a refresh scope's
+        overlay, against 0.6 ms for three sessions by
+        ``idx_messages_project_session_ts``.
         """
         if self._project_id is None:
             return {}
 
         result: Dict[str, set[str]] = {}
-        with self._get_connection() as conn:
-            for row in conn.execute(
-                """SELECT DISTINCT m.session_id, cf.file_name
+        query = """SELECT DISTINCT m.session_id, cf.file_name
                    FROM messages m JOIN cached_files cf ON m.file_id = cf.id
-                   WHERE m.project_id = ? AND m.session_id IS NOT NULL""",
-                (self._project_id,),
-            ):
-                result.setdefault(row["session_id"], set()).add(row["file_name"])
+                   WHERE m.project_id = ? AND m.session_id {}"""
+        if session_ids is None:
+            batches = [(query.format("IS NOT NULL"), ())]
+        else:
+            wanted = sorted(set(session_ids))
+            batches = [
+                (query.format(f"IN ({','.join('?' * len(chunk))})"), tuple(chunk))
+                for chunk in (
+                    wanted[i : i + self._IN_CHUNK]
+                    for i in range(0, len(wanted), self._IN_CHUNK)
+                )
+            ]
+        with self._get_connection() as conn:
+            for sql, args in batches:
+                for row in conn.execute(sql, (self._project_id, *args)):
+                    result.setdefault(row["session_id"], set()).add(row["file_name"])
         return result
 
     # ----- Incremental cache refresh queries (stage 4) -----------------

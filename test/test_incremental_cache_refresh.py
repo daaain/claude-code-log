@@ -694,6 +694,29 @@ class TestIncrementalDeclines:
 
         _run_scenario(tmp_path, monkeypatch, mutate, expect_incremental=False)
 
+    def test_missing_row_for_a_session_another_file_couples_in_declines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The same pre-009 shape, but the row-less session's file is not
+        # the one that changed: a new session resuming from it pulls it
+        # into the closure, and its prior entries are in a file this
+        # refresh never rewrote.
+        def mutate(p: Path) -> None:
+            cm = CacheManager(p, get_library_version())
+            with cm._get_connection() as conn:  # pyright: ignore[reportPrivateUsage]
+                conn.execute("DELETE FROM sessions WHERE session_id = 'sess-a'")
+                conn.commit()
+            _write_jsonl(
+                p / "sess-r.jsonl",
+                [
+                    _entry(
+                        "user", "sess-r", "r1", "a3", "2025-07-06T09:00:00.000Z", "Back"
+                    ),
+                ],
+            )
+
+        _run_scenario(tmp_path, monkeypatch, mutate, expect_incremental=False)
+
 
 class TestIncrementalStability:
     def test_second_run_is_fresh(
@@ -770,3 +793,15 @@ class TestIncrementalCost:
 
         assert len(states["sess-b.jsonl"].row_fingerprints) == 5
         assert len(built) == 2
+
+    def test_the_file_map_can_be_read_for_named_sessions(self, tmp_path: Path) -> None:
+        project = _base_project(tmp_path / "p")
+        _convert(project)
+        manager = CacheManager(project, get_library_version())
+        whole = manager.get_session_file_map()
+
+        assert manager.get_session_file_map(["sess-b", "sess-a", "absent"]) == {
+            "sess-a": whole["sess-a"],
+            "sess-b": whole["sess-b"],
+        }
+        assert manager.get_session_file_map([]) == {}
