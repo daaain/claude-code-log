@@ -1467,7 +1467,7 @@ def load_directory_transcripts(
     # Collect UUIDs from unloaded subagent files (e.g. aprompt_suggestion
     # agents never referenced via agentId) to suppress orphan warnings.
     # A silent load raises none, so it skips reading those files.
-    unloaded_sidechain_uuids = (
+    unloaded_sidechain_uuids: set[str] = (
         set() if silent else _scan_sidechain_uuids(directory_path)
     )
 
@@ -1841,7 +1841,7 @@ def _load_sessions_partial(
     # subagent files. Over-suppression only quiets a warning; it never
     # changes output — and a silent load raises none, so it skips
     # reading every sub-agent file of the loaded sessions.
-    suppression = (
+    suppression: set[str] = (
         set()
         if silent
         else _scan_sidechain_uuids(directory_path, [f.stem for f in trunk_files])
@@ -4845,7 +4845,9 @@ def _incremental_cache_refresh(
         # modified files and their sub-agent files, and a trunk's rows
         # carry its sub-agents' spliced entries, so a session an agent
         # file names is named by its trunk file too.
-        old_sessions = set().union(*(s.sessions for s in old_states.values()))
+        old_sessions: set[str] = set()
+        for state in old_states.values():
+            old_sessions |= state.sessions
         modified_set = set(modified_names)
         for sid in closure:
             if sid in old_rows:

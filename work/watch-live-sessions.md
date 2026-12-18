@@ -246,6 +246,22 @@ needs on big files; track B is unchanged.
 
 ### C. The per-tick O(entries) costs (§4), each its own PR
 
+**Status (2026-12-18).** The cProfile shares in §4 overstate whatever
+makes millions of small calls, `deepcopy` above all. Timed per phase
+without a profiler, on a 195 MB session with 37 sub-agents (22k
+entries), one appended line cost **5.7 s** of CPU: the trunk's row
+rewrite and merge 2.2 s, the sub-agent uuid scan 1.1 s, the store's deep
+copies 0.45 s, the sub-agent transcripts reloaded from the cache 0.44 s,
+`get_file_states` 0.64 s — most of that a `setdefault` building a
+Pydantic model per row. A normal session (13 MB) cost **0.63 s**. Landed
+on `watch-tick-diary`: one model per file in `get_file_states`, the
+session file map read only for the sessions asked about, no sub-agent
+scan on a silent load, shallow store handouts (item 9, by a contract
+instead of by making the mutators copy), one `vm_stat` fork a tick.
+Now **4.2 s** and **0.40 s**. What is left on the big session is item 11
+(2.35 s of the 4.2) and the sub-agent reload; item 10 would save at most
+0.24 s.
+
 9. **Stop copying the file to read a line.** Decide the store's mutation
    contract: find the consumers that mutate (`git grep` for in-place
    changes on `TranscriptEntry` after `load_transcript`), make them copy
