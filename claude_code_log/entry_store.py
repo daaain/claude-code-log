@@ -35,16 +35,22 @@ Scope and lifetime are deliberately narrow — the same posture as
   mismatch declines to the cache. A stamp taken before the parse can only
   be older than the entries describe, so a file that grew mid-parse
   declines rather than serving a list that does not match its stamp.
-- **Handouts are deep copies.** The pipeline mutates entries in place —
-  ``_integrate_agent_entries`` appends ``#agent-{id}`` to ``sessionId``
-  (not idempotent) and dedup re-parents around dropped copies — and today
-  each consumer gets freshly deserialised objects. Serving the same
-  objects twice would let one consumer's mutations leak into another's
-  view, so ``get`` returns a ``deepcopy``. That is cheap and stays cheap
-  because the bulk of an entry is immutable strings, which ``deepcopy``
-  shares rather than copies: measured **2.0 ms and 0.83 MB** for the
-  207-entry, 39.7 MB session above, against 123 ms to rebuild it from the
-  cache.
+- **Handouts are shallow copies.** The pipeline reassigns entries'
+  fields in place — ``_integrate_agent_entries`` appends ``#agent-{id}``
+  to ``sessionId`` (not idempotent), dedup re-parents around dropped
+  copies, sub-agent links set ``spawnedAgentId`` — and each consumer must
+  see the entries as parsed. Serving the same objects twice would let one
+  consumer's reassignments leak into another's view, so ``get`` hands out
+  a new list of new entry objects (``copy.copy``), whose values are the
+  held entries' own. The contract that buys: **a consumer may reassign
+  an entry's fields but never change a value it holds in place** (a
+  message's content list, a tool result's dict). Nothing in the pipeline
+  does, and ``TestHandoutContract`` holds every held list against its
+  stored state across watch ticks to keep it so. Handouts used to be
+  deep copies, safe by construction and measured at 2.0 ms for a
+  207-entry session; but deep-copying is per object, and a 22k-entry
+  session took 243 ms a handout, three handouts a tick, against 34 ms
+  shallow.
 
 The store is a pure performance feature: a conversion with no store (or
 a declined ``put``) behaves exactly as before.
@@ -215,6 +221,11 @@ class PendingStamp:
         return (self.size, self.mtime_ns, self.snapshot.fingerprint(scope))
 
 
+def _handout(entries: list["TranscriptEntry"]) -> list["TranscriptEntry"]:
+    """New entry objects holding the same values (see the module docstring)."""
+    return [copy.copy(entry) for entry in entries]
+
+
 class ParsedEntryStore:
     """Entries a conversion has already parsed, keyed by source file."""
 
@@ -245,10 +256,10 @@ class ParsedEntryStore:
     ) -> None:
         """Hold ``entries`` as the parse of ``path``'s first ``prefix_len`` bytes.
 
-        Copied on the way in, because the caller goes on to run
-        post-processing that mutates entries in place (see the module
-        docstring) and a later tick must resume from the pre-mutation
-        state.
+        Copied on the way in (shallowly, see the module docstring),
+        because the caller goes on to run post-processing that reassigns
+        entries' fields and a later tick must resume from the state
+        before it.
 
         Charged against the same budget as :meth:`put`, and for the same
         reason twice over: a ``watch`` owns one store for the life of the
@@ -272,7 +283,7 @@ class ParsedEntryStore:
             self.drop_prefix(path)
             return
         self.drop_prefix(path)
-        held.entries = copy.deepcopy(entries)
+        held.entries = _handout(entries)
         self._bytes += size
         self._prefixes[str(path)] = held
         self._evict_to_budget()
@@ -291,7 +302,7 @@ class ParsedEntryStore:
         return HeldPrefix(
             prefix_len=held.prefix_len,
             digest=held.digest,
-            entries=copy.deepcopy(held.entries),
+            entries=_handout(held.entries),
             agent_ids=set(held.agent_ids),
             line_count=held.line_count,
             image_chars=held.image_chars,
@@ -401,8 +412,8 @@ class ParsedEntryStore:
             self.misses += 1
             return None
         self.hits += 1
-        # Deep copy, because consumers mutate: see the module docstring.
-        return copy.deepcopy(entries)
+        # Copied, because consumers reassign fields: see the module docstring.
+        return _handout(entries)
 
     # ---- introspection ---------------------------------------------------
 
