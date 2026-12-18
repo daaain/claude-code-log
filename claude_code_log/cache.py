@@ -3330,9 +3330,13 @@ class CacheManager:
                         ORDER BY file_id, id""",
                     chunk_ids,
                 ):
-                    state = result.setdefault(
-                        names_by_id[row["file_id"]], CachedFileState()
-                    )
+                    # Not `setdefault(name, CachedFileState())`: its default
+                    # is built for every row, and a CachedFileState deep-
+                    # copies eight mutable defaults on construction.
+                    name = names_by_id[row["file_id"]]
+                    state = result.get(name)
+                    if state is None:
+                        state = result[name] = CachedFileState()
                     state.row_fingerprints.append(
                         hashlib.sha256(bytes(row["content"])).digest()
                     )
@@ -3361,7 +3365,8 @@ class CacheManager:
             # name resolution above already enumerated exactly those
             # files, so no second query is needed.
             for name in names_by_id.values():
-                result.setdefault(name, CachedFileState())
+                if name not in result:
+                    result[name] = CachedFileState()
         return result
 
     def get_parent_uuid_dependents(self, uuids: List[str]) -> Dict[str, set[str]]:

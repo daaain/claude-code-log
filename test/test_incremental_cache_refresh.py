@@ -742,3 +742,31 @@ class TestIncrementalStability:
         monkeypatch.setattr(converter, "load_directory_transcripts", _fail)
         _convert(project)
         assert (project / "session-sess-d.html").exists()
+
+
+class TestIncrementalCost:
+    def test_file_states_are_built_once_per_file_not_per_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reading a file's identity state builds one ``CachedFileState``
+        per file. It is a Pydantic model whose eight mutable defaults are
+        deep-copied on construction, and building one per *row* (a
+        ``setdefault`` default is evaluated even when the key exists) was
+        most of a watch tick on a session of 12k entries."""
+        from claude_code_log import cache
+
+        project = _base_project(tmp_path / "p")
+        _convert(project)
+        built: list[None] = []
+
+        class Counting(cache.CachedFileState):
+            def __init__(self, **data: Any) -> None:
+                built.append(None)
+                super().__init__(**data)
+
+        monkeypatch.setattr(cache, "CachedFileState", Counting)
+        manager = CacheManager(project, get_library_version())
+        states = manager.get_file_states(["sess-a.jsonl", "sess-b.jsonl"])
+
+        assert len(states["sess-b.jsonl"].row_fingerprints) == 5
+        assert len(built) == 2
