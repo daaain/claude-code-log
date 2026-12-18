@@ -142,6 +142,7 @@ page notices on its next poll.
 | `--quiet-period` | `0.3` | Wait for changes to settle before converting |
 | `--max-latency` | `2.0` | Convert anyway after this long, so a long unbroken stream still surfaces |
 | `--all-projects` | off | Watch the whole archive instead of one project |
+| `--index-interval` | `300` | Watching a whole archive: refresh the index and search pages at most this often while sessions change (a new or deleted session refreshes them at once; the recent page follows every change). `0` refreshes them on every change. Also on `serve` |
 | `--combined` | `no` | `no` keeps ticks cheap: only the changed session is regenerated |
 | `--theme` | `$CLAUDE_CODE_LOG_THEME`, else `default` | HTML theme: `classic` (current look), `minimal`, or `default` (the built-in default, currently `classic`). Also on `serve` |
 | `--show-temp-projects` | off (`$CLAUDE_CODE_LOG_SHOW_TEMP_PROJECTS`) | List temp-dir sessions on the recent page instead of leaving them out, and, with `--all-projects`, temp-dir projects with the rest on the index instead of folding them. A one-project `watch` never rewrites the index, so there only the recent page changes. Also on `serve` |
@@ -155,6 +156,12 @@ few seconds and in between checks just the sessions written in the last
 ten minutes. A new session, or one you come back to after a while, can
 take those few seconds longer to appear; after its first change it is
 checked on every poll again.
+
+Over a whole archive, each change converts only the project it belongs
+to. The index and search pages, which gather every project, are rewritten
+at most every five minutes while sessions change (`--index-interval`), and
+at once when a session appears or is deleted; the recent sessions page
+follows every change.
 
 Only the conversion the watch runs when it starts, which may have a lot
 to catch up on, spreads over several processes

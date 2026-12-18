@@ -1790,6 +1790,29 @@ archive root those are projects, which can have any name. It prunes by
 name rather than following Claude Code's layout because a watch root
 can be any tree, a Codex one included.
 
+**Scoped archive ticks.** An archive watch (`watch --all-projects`,
+`serve --watch`) does not answer a change with a whole hierarchy pass.
+`watch.ScopedArchiveTicks` maps the changed paths to the projects that own
+them (`changed_project_dirs`) and converts just those:
+`process_projects_hierarchy(only_projects=...)` plans and converts them
+exactly as a full pass would, then stops before phase 3 (the index, search
+and recent pages, which aggregate every project) and before the
+archive-wide housekeeping (search-index catch-up, image sweep, compaction,
+WAL reset). The caller then rewrites `recent-data.js` with its
+`RecentMemo`, so the recent page follows every tick. The full pass runs at
+once when a tick adds or removes a session transcript
+(`<project>/<session>.jsonl`; a sub-agent's file is not a new session) or
+holds a change it cannot attribute to a project, and otherwise from the
+engine's `on_idle` hook once `--index-interval` (300 s) has passed since
+the last one, if anything changed since; `0` keeps a full pass on every
+tick, as does `watch --output`, whose recent-page links only the full pass
+can make. Because a scoped tick is single-project conversions run inline,
+`watch --all-projects` now holds a `ParsedEntryStore` too. Measured on a
+clone of a 113-project archive, CPU per one-line append: 1.23 s for the
+full pass, 0.54 s scoped with the store (the no-change full pass alone was
+0.35 s). This is track B.6 of `work/watch-live-sessions.md`, adapted: that
+branch left the index stale until restart.
+
 Debounce is a quiet period (`--quiet-period`, 300ms) with a max-latency
 cap (`--max-latency`, 2s): a turn writes several entries in quick
 succession, so without the quiet period most of a turn is spent rendering

@@ -12,7 +12,7 @@ import re
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Generator, Iterator
+from collections.abc import Collection, Generator, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -5159,7 +5159,7 @@ def ensure_fresh_cache_detailed(
             if cache_manager.has_cached_files()
             else cache_manager.cold_build()
         )
-        with scope:
+        with _forget_on_failure(entry_store, modified_files), scope:
             # Streaming stage 4: when the update is driven purely by
             # changed files over a populated cache, refresh from those
             # files' bounded closure instead of loading the whole
@@ -5200,6 +5200,29 @@ def ensure_fresh_cache_detailed(
             )
             _update_cache_with_session_data(cache_manager, messages)
     return CacheRefresh.FULL
+
+
+@contextlib.contextmanager
+def _forget_on_failure(
+    entry_store: "Optional[ParsedEntryStore]", files: list[Path]
+) -> Iterator[None]:
+    """Drop ``files`` from a caller's store if the refresh scope fails.
+
+    The incremental refresh puts each modified file's parse (entries and
+    resumable prefix) in the store before the scope's merge commits the
+    rows it parsed. When the merge fails, the cache is as it was, but a
+    store a watch keeps across ticks would still hold the parse; the
+    retry, the pass's own or the next tick's, would take it, return
+    before writing rows, and leave the file current with its new lines
+    missing.
+    """
+    try:
+        yield
+    except BaseException:
+        if entry_store is not None:
+            for path in files:
+                entry_store.forget(path)
+        raise
 
 
 def _update_cache_with_session_data(
@@ -7143,6 +7166,7 @@ def process_projects_hierarchy(
     force: bool = False,
     show_temp_projects: bool = False,
     recent_memo: "Optional[RecentMemo]" = None,
+    only_projects: Optional[Collection[Path]] = None,
 ) -> Path:
     """Process the entire ~/.claude/projects/ hierarchy and create linked output files.
 
@@ -7162,6 +7186,10 @@ def process_projects_hierarchy(
     ``recent_memo`` carries the recent page's session summaries from one
     pass to the next (``recent.RecentMemo``): ``watch --all-projects``
     owns one, so a tick re-reads only the recent sessions that changed.
+
+    ``only_projects`` scopes the pass to those project directories and
+    stops before the archive-wide work: the watch tick's entry point. See
+    the note on ``_process_projects_hierarchy``.
     """
     from .pass_lock import pass_lock
     from .search import deferred_index_maintenance
@@ -7222,8 +7250,13 @@ def process_projects_hierarchy(
                 force=force,
                 show_temp_projects=show_temp_projects,
                 recent_memo=recent_memo,
+                only_projects=only_projects,
             )
-        if use_cache:
+        # A scoped pass leaves the archive-wide housekeeping (search-index
+        # catch-up, image sweep, compaction, the WAL reset) to the next
+        # full pass, as it leaves the index: a watch runs one every few
+        # minutes (watch.ScopedArchiveTicks).
+        if use_cache and only_projects is None:
             # The pass's workers have all exited: the files they rewrote
             # are re-indexed for search now, serially, with no sibling
             # waiting on the lock — and then the WAL can be reset, see
@@ -7364,6 +7397,7 @@ def _process_projects_hierarchy(
     force: bool = False,
     show_temp_projects: bool = False,
     recent_memo: "Optional[RecentMemo]" = None,
+    only_projects: Optional[Collection[Path]] = None,
 ) -> Path:
     """Process the entire ~/.claude/projects/ hierarchy and create linked output files.
 
@@ -7395,6 +7429,18 @@ def _process_projects_hierarchy(
         theme: HTML theme (see ``convert_jsonl_to``). The theme shares
             filenames with every other theme, so it reaches the per-project
             staleness plan (``_plan_project``) as well as the conversion.
+        only_projects: When set, convert just these project directories
+            (matched by name against ``projects_path``'s children) and
+            **stop before phase 3**. This is the watch tick's entry point:
+            everything about how a project converts (plan, destination,
+            search link, lease) is exactly the full pass's, but phase 3
+            aggregates every project so the index, search and recent
+            pages can be rewritten, and that is O(archive) work a tick
+            scoped to what changed has no use for. The pages on disk keep
+            serving until a full pass refreshes them; the caller refreshes
+            the recent page's data itself. A named project that has
+            vanished or has no transcripts is skipped rather than raising:
+            a watch tick must survive a deleted project.
         failed_projects: When given, the names of the projects that failed
             are appended to it (see ``process_projects_hierarchy``).
         force: With a date window, write over the view's files that
@@ -7419,15 +7465,26 @@ def _process_projects_hierarchy(
     if not projects_path.exists():
         raise FileNotFoundError(f"Projects path not found: {projects_path}")
 
-    # Find all project directories (those with JSONL files)
-    project_dirs: list[Path] = []
-    for child in projects_path.iterdir():
-        if child.is_dir() and list(child.glob("*.jsonl")):
-            project_dirs.append(child)
+    # Find all project directories (those with JSONL files). A scoped pass
+    # goes straight to the named projects: the watcher already knows which
+    # changed, so listing every project directory and its transcripts is
+    # the O(archive) work it exists to skip. Matched by name, since the
+    # callers hand back children of `projects_path`
+    # (`watch.changed_project_dirs`); one that vanished is skipped.
+    candidates = (
+        sorted(projects_path / p.name for p in only_projects)
+        if only_projects is not None
+        else projects_path.iterdir()
+    )
+    project_dirs: list[Path] = [
+        child for child in candidates if child.is_dir() and any(child.glob("*.jsonl"))
+    ]
 
-    # Find archived projects (projects in cache but without JSONL files)
+    # Find archived projects (projects in cache but without JSONL files).
+    # A scoped pass skips them: they have no source files, so they cannot
+    # be what changed, and finding them reads every cached project.
     archived_project_dirs: list[Path] = []
-    if use_cache:
+    if use_cache and only_projects is None:
         cached_projects = get_all_cached_projects(projects_path)
         active_project_paths = {str(p) for p in project_dirs}
         for project_path_str, is_archived in cached_projects:
@@ -7435,6 +7492,11 @@ def _process_projects_hierarchy(
                 archived_project_dirs.append(Path(project_path_str))
 
     if not project_dirs and not archived_project_dirs:
+        if only_projects is not None:
+            # Every named project vanished (or lost its transcripts)
+            # between the change being seen and this pass: a no-op.
+            root = output_dir if output_dir is not None else projects_path
+            return root / get_index_filename(output_format)
         raise FileNotFoundError(
             f"No project directories with JSONL files found in {projects_path}"
         )
@@ -7889,6 +7951,24 @@ def _process_projects_hierarchy(
         _convert_plan_inline(
             plan, render_jobs=min(render_budget, job_budget), final_attempt=True
         )
+
+    # ---- A scoped pass is done: phase 3 is the O(archive) part (see
+    # `only_projects`). Report as the full pass does, failures included.
+    if only_projects is not None:
+        for plan in plans:
+            project_stats.append((plan.project_dir.name, plan.stats))
+            for warning in plan.stats.warnings:
+                print(f"  Warning ({plan.project_dir.name}): {warning}")
+            for error in plan.stats.errors:
+                print(f"  Error ({plan.project_dir.name}): {error}")
+        if failed_projects is not None:
+            failed_projects.extend(
+                name for name, stats in project_stats if stats.errors
+            )
+        print(
+            f"Processed {len(plans)} projects in {time.monotonic() - start_time:.1f}s"
+        )
+        return index_root / get_index_filename(output_format)
 
     # ---- Phase 3 (collect): aggregate per-project index data from the
     # now-fresh cache. Sequential — cheap cache reads (the no-cache
