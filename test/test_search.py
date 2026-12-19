@@ -542,7 +542,8 @@ def test_search_respects_field_selection(cache: sqlite3.Connection) -> None:
             "type": "user",
             "message": {
                 "content": [
-                    {"type": "tool_result", "content": "a rare_token in tool output"}
+                    {"type": "text", "text": "garden"},
+                    {"type": "tool_result", "content": "a rare_token in tool output"},
                 ]
             },
         },
@@ -554,6 +555,12 @@ def test_search_respects_field_selection(cache: sqlite3.Connection) -> None:
     hits = search(cache, "rare_token", fields=SEARCH_FIELDS)
     assert len(hits) == 1
     assert hits[0].field == "tool_result"
+
+    # Even the second term must be found within the selected fields.
+    for query in ("garden rare_token", "rare_token garden"):
+        assert search(cache, query) == []
+        assert count_matches(cache, query) == 0
+        assert len(search(cache, query, fields=SEARCH_FIELDS)) == 1
 
 
 def test_skip_types_are_not_indexed(cache: sqlite3.Connection) -> None:
