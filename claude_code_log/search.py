@@ -1085,7 +1085,7 @@ def _match_expression(escaped: str, fields: Sequence[str]) -> str:
         return escaped
     if not fields or set(fields) == set(SEARCH_FIELDS):
         return escaped
-    return "{" + " ".join(fields) + "} : " + escaped
+    return "{" + " ".join(fields) + "} : (" + escaped + ")"
 
 
 def _build_query(
