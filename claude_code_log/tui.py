@@ -607,48 +607,54 @@ class MarkdownViewerScreen(ModalScreen[None]):
         cutting mid-section, but will split within sections if
         a single section exceeds PAGE_SIZE_CHARS.
         """
-        import re
+        from io import StringIO
 
-        if len(content) <= self.PAGE_SIZE_CHARS:
+        limit = self.PAGE_SIZE_CHARS
+
+        if len(content) <= limit:
             return [content]
+
+        # Textual parses each page separately. Treat a fence that fits on
+        # one page as a single line, so a literal "## " inside it cannot
+        # start a section and a page break cannot strand its closing fence.
+        lines = list(StringIO(content))
+        if "```" in content or "~~~" in content:
+            from markdown_it import MarkdownIt
+
+            parser = MarkdownIt("gfm-like")
+            for token in parser.block.parse(content, parser, {}, []) or []:
+                if token.type == "fence" and token.map:
+                    start, end = token.map
+                    block = "".join(lines[start:end])
+                    if len(block) <= limit:
+                        # Keep the line numbers of subsequent tokens stable.
+                        lines[start:end] = [block] + [""] * (end - start - 1)
+
+        sections: list[list[str]] = [[]]
+        for line in lines:
+            if line.startswith("## "):
+                sections.append([])
+            sections[-1].append(line)
 
         pages: list[str] = []
         current_page = ""
-
-        # Split by level 2 headings, keeping the delimiter
-        sections = re.split(r"(\n(?=## ))", content)
-
         for section in sections:
-            if not section:
+            text = "".join(section)
+            if current_page and len(current_page) + len(text) > limit:
+                pages.append(current_page)
+                current_page = ""
+            if len(text) <= limit:
+                current_page += text
                 continue
-
-            # If adding this section exceeds page size
-            if len(current_page) + len(section) > self.PAGE_SIZE_CHARS:
-                # If current page has content, save it
-                if current_page.strip():
+            for part in section:
+                if current_page and len(current_page) + len(part) > limit:
                     pages.append(current_page)
                     current_page = ""
+                current_page += part
 
-                # If section itself exceeds page size, split it by lines
-                if len(section) > self.PAGE_SIZE_CHARS:
-                    lines = section.split("\n")
-                    for line in lines:
-                        if len(current_page) + len(line) + 1 > self.PAGE_SIZE_CHARS:
-                            if current_page.strip():
-                                pages.append(current_page)
-                            current_page = line + "\n"
-                        else:
-                            current_page += line + "\n"
-                else:
-                    current_page = section
-            else:
-                current_page += section
-
-        # Don't forget the last page
-        if current_page.strip():
+        if current_page:
             pages.append(current_page)
-
-        return pages if pages else [content]
+        return [page for page in pages if page.strip()] or [content]
 
     def compose(self) -> ComposeResult:
         with Container(id="md-container"):
