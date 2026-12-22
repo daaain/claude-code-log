@@ -32,7 +32,7 @@ from claude_code_log.converter import (
     process_projects_hierarchy,
 )
 from claude_code_log.cache import CacheManager, get_library_version
-from test.conftest import assert_regenerated
+from test.conftest import assert_regenerated, remove_generated_output
 
 # Path to realistic test data
 REAL_PROJECTS_DIR = Path(__file__).parent / "test_data" / "real_projects"
@@ -144,24 +144,14 @@ def real_projects_path() -> Path:
 def temp_projects_copy(real_projects_path: Path) -> Generator[Path, None, None]:
     """Create a temporary copy of test projects for isolated testing.
 
-    This fixture copies all test data to a temp directory and cleans up
-    any existing cache/HTML files to ensure fresh state for each test.
+    This fixture copies all test data to a temp directory and removes any
+    output an earlier run left in it, so each test starts from fresh state.
     """
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_projects = Path(temp_dir) / "projects"
         shutil.copytree(real_projects_path, temp_projects)
         _shrink_large_transcripts(temp_projects)
-
-        # Clean any existing cache/HTML to ensure fresh state
-        for project_dir in temp_projects.iterdir():
-            if project_dir.is_dir():
-                # Remove cache directory
-                cache_dir = project_dir / "cache"
-                if cache_dir.exists():
-                    shutil.rmtree(cache_dir)
-                # Remove HTML files
-                for html_file in project_dir.glob("*.html"):
-                    html_file.unlink()
+        remove_generated_output(temp_projects)
 
         yield temp_projects
 
@@ -177,15 +167,7 @@ def projects_with_cache(real_projects_path: Path) -> Generator[Path, None, None]
         temp_projects = Path(temp_dir) / "projects"
         shutil.copytree(real_projects_path, temp_projects)
         _shrink_large_transcripts(temp_projects)
-
-        # Clean any existing cache/HTML first
-        for project_dir in temp_projects.iterdir():
-            if project_dir.is_dir():
-                cache_dir = project_dir / "cache"
-                if cache_dir.exists():
-                    shutil.rmtree(cache_dir)
-                for html_file in project_dir.glob("*.html"):
-                    html_file.unlink()
+        remove_generated_output(temp_projects)
 
         # Generate cache/HTML for JSSoundRecorder (smallest project)
         jss_project = temp_projects / "-Users-dain-workspace-JSSoundRecorder"
@@ -193,6 +175,65 @@ def projects_with_cache(real_projects_path: Path) -> Generator[Path, None, None]
             convert_jsonl_to_html(jss_project)
 
         yield temp_projects
+
+
+_STALE = b"stale output of an earlier run"
+_STALE_PROJECT = "-Users-dain-workspace-JSSoundRecorder"
+
+
+class TestCopiesHoldNoEarlierOutput:
+    """The copy fixtures hand a test a tree holding nothing an earlier run wrote.
+
+    The source tree can hold such output: its generated files are
+    gitignored, so a run pointed at it in place leaves them behind
+    unnoticed. A stale top-level ``index.html`` copied along made every
+    date-filtered test refuse its destination.
+    """
+
+    @pytest.fixture
+    def real_projects_path(self, tmp_path_factory: pytest.TempPathFactory) -> Path:
+        """One real project, with a run's output planted around it."""
+        source = tmp_path_factory.mktemp("stale-source") / "projects"
+        project = source / _STALE_PROJECT
+        shutil.copytree(REAL_PROJECTS_DIR / _STALE_PROJECT, project)
+        for name in (
+            "index.html",
+            "index.md",
+            "all-projects-summary.json",
+            "search.html",
+            "recent.html",
+            "recent-data.js",
+            "claude-code-log-cache.db",
+            "claude-code-log-cache.db-wal",
+            "claude-code-log-cache.db-shm",
+            "assets/vendor.js",
+        ):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(_STALE)
+        for name in (
+            "combined_transcripts.html",
+            "combined_transcripts.md",
+            "combined_transcripts.json",
+            "cache/x.json",
+            "images/x.png",
+        ):
+            (project / name).parent.mkdir(parents=True, exist_ok=True)
+            (project / name).write_bytes(_STALE)
+        return source
+
+    @staticmethod
+    def _stale_files(root: Path) -> list[str]:
+        return sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and p.read_bytes() == _STALE
+        )
+
+    def test_temp_projects_copy(self, temp_projects_copy: Path) -> None:
+        assert self._stale_files(temp_projects_copy) == []
+
+    def test_projects_with_cache(self, projects_with_cache: Path) -> None:
+        assert self._stale_files(projects_with_cache) == []
 
 
 @pytest.mark.integration
