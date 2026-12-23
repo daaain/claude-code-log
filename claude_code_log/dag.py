@@ -29,11 +29,6 @@ from .models import (
 )
 from .utils import PrintableArgsFilter
 
-# Tool names whose ``tool_use`` block spawns a subagent thread. Used by
-# ``_collect_agent_anchors`` to keep nested-Agent assistant entries from
-# being swept up as silent dead-end skips.
-_SPAWN_TOOL_NAMES: frozenset[str] = frozenset({"Task", "Agent"})
-
 # Entry types that participate in the DAG for chain continuity but
 # carry no conversational content — neither user/assistant turns nor
 # system info shown to the user. ``PassthroughTranscriptEntry`` covers
@@ -308,55 +303,33 @@ def _collect_descendants(
             _collect_descendants(child, session_uuids, nodes, result)
 
 
-def _collect_agent_anchors(
+def _conversation_below(
     uuid: str,
     session_uuids: set[str],
     nodes: dict[str, MessageNode],
-    max_depth: int = 20,
-) -> list[str]:
-    """Find spawn-related descendants worth lifting back into the chain.
+) -> list[tuple[str, str]]:
+    """``uuid`` and the user/assistant entries of its subtree, to stitch in.
 
-    Two kinds of "anchors" are surfaced:
-
-    1. ``UserTranscriptEntry`` with an ``agentId`` set — the trunk
-       tool_results that anchor subagent sessions: the subagent's
-       sidechain entries list this UUID as their ``parentUuid``, and
-       the session tree attaches the subagent DAG-line here.
-    2. ``AssistantTranscriptEntry`` whose ``message.content`` carries a
-       ``Task`` or ``Agent`` tool_use block — i.e. a spawning
-       assistant in a nested-Agent chain. Without this, a fork point
-       higher up classifies the whole nested-Agent subtree as dead-end
-       and its inner spawning assistants get dropped, hiding every
-       nested Agent invocation from the rendered transcript (concrete
-       repro: the wave-1/wave-2 carol agents in the experiments-
-       worktrees fixture).
-
-    When the stitch logic classifies a sibling subtree as dead-end,
-    these anchors would otherwise be dropped; surfacing them keeps
-    both the subagent attachments AND the spawning tool_use cards
-    reachable.
+    Pairs of (sort key, uuid). The key is the entry's timestamp, or its
+    parent's key when that is later: injected entries can be stamped a few
+    milliseconds before the tool_result they hang under, and must not sort
+    ahead of it. Structural entries (attachments, ``progress``) are left out,
+    as in every other stitch.
     """
-    anchors: list[str] = []
-    stack: list[tuple[str, int]] = [(uuid, 0)]
+    found: list[tuple[str, str]] = []
+    stack: list[tuple[str, str]] = [("", uuid)]
     seen: set[str] = set()
     while stack:
-        current, depth = stack.pop()
+        parent_key, current = stack.pop()
         if current in seen or current not in session_uuids:
             continue
         seen.add(current)
-        if depth >= max_depth:
-            continue
-        entry = nodes[current].entry
-        if isinstance(entry, UserTranscriptEntry) and entry.agentId:
-            anchors.append(current)
-        elif isinstance(entry, AssistantTranscriptEntry) and any(
-            isinstance(item, ToolUseContent) and item.name in _SPAWN_TOOL_NAMES
-            for item in entry.message.content
-        ):
-            anchors.append(current)
-        for c in nodes[current].children_uuids:
-            stack.append((c, depth + 1))
-    return anchors
+        node = nodes[current]
+        key = max(node.timestamp, parent_key)
+        if isinstance(node.entry, (UserTranscriptEntry, AssistantTranscriptEntry)):
+            found.append((key, current))
+        stack.extend((key, c) for c in node.children_uuids)
+    return found
 
 
 def _is_subtree_dead_end(
@@ -584,12 +557,13 @@ def _stitch_tool_results(
 
     Variant 2 — User child continues, Assistant subtree dead-ends:
         A(tool_use) → U(tool_result) → A(response) → ...  [main chain]
-                    → A(tool_use) → ... → dead ends       [progress artifact]
+                    → A(tool_use) → ... → dead ends       [parallel calls]
 
-    Returns a stitched ordering placing dead-end children first, then
-    the single continuation child.  Returns None if the pattern doesn't
-    match.  Callers should treat `result[:-1]` as dead-end nodes whose
-    subtree descendants are skipped, and `result[-1]` as the continuation.
+    Returns a stitched ordering placing dead-end children first (in variant
+    2 with the conversation below them), then the single continuation
+    child.  Returns None if the pattern doesn't match.  Callers should treat
+    `result[:-1]` as dead-end nodes whose other descendants are skipped, and
+    `result[-1]` as the continuation.
     """
     # Separate into user (tool_result) and assistant (continuation) children
     user_children = [
@@ -645,29 +619,16 @@ def _stitch_tool_results(
         if not _is_subtree_dead_end(uc, session_uuids, nodes):
             return None
 
-    # Agent-anchor preservation: parallel `Task` tool_uses emit sibling
-    # tool_result anchors whose parent assistants are each other's dead-end
-    # subtree. Extracting anchors ensures their subagent sessions stay
-    # attached even when the continuation runs through an outer sibling.
-    # Also surfaces nested-spawn assistants so their Agent tool_use cards
-    # don't disappear from the trunk view.
-    extracted_anchors: list[str] = []
+    # Parallel calls hang under each other, each result under its own call, and
+    # the conversation goes on from one of the results. When that isn't the last
+    # call's, the later calls and their results are in these dead-end subtrees:
+    # stitch them in, or calls that ran go missing from the transcript, along
+    # with the subagents attached to them.
+    dead_ends = [(nodes[uc].timestamp, uc) for uc in user_dead]
     for ac in assistant_children:
-        extracted_anchors.extend(_collect_agent_anchors(ac, session_uuids, nodes))
-
-    # Stitch: dead-end children first, then the continuing user child.
-    # Dedup: the assistant_children already cover their own roots; the
-    # anchor collector also returns those when they carry spawn tool_use
-    # blocks, so a plain concatenation would emit them twice.
-    seen: set[str] = set()
-    dead_ends: list[str] = []
-    for uuid in user_dead + assistant_children + extracted_anchors:
-        if uuid in seen:
-            continue
-        seen.add(uuid)
-        dead_ends.append(uuid)
-    dead_ends.sort(key=lambda c: nodes[c].timestamp)
-    return dead_ends + user_with_cont
+        dead_ends.extend(_conversation_below(ac, session_uuids, nodes))
+    dead_ends.sort(key=lambda pair: pair[0])
+    return [uuid for _, uuid in dead_ends] + user_with_cont
 
 
 def _is_continuation_fork(
