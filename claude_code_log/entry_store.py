@@ -46,7 +46,8 @@ Scope and lifetime are deliberately narrow — the same posture as
   an entry's fields but never change a value it holds in place** (a
   message's content list, a tool result's dict). Nothing in the pipeline
   does, and ``TestHandoutContract`` holds every held list against its
-  stored state across watch ticks to keep it so. Handouts used to be
+  stored state across watch ticks to keep it so. Plugins can't be held to
+  it, so ``plugins.apply_transformers`` gives them a deep copy. Handouts used to be
   deep copies, safe by construction and measured at 2.0 ms for a
   207-entry session; but deep-copying is per object, and a 22k-entry
   session took 243 ms a handout, three handouts a tick, against 34 ms

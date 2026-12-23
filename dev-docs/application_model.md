@@ -2138,7 +2138,8 @@ reason it is a parameter rather than a memo:
   never change a value it holds in place (a content list, a tool result's
   dict). `TestHandoutContract` holds every held list against its stored
   state across watch ticks over the sub-agent, teammate, async-agent and
-  workflow fixtures. Handouts were deep copies until deep-copying 22k
+  workflow fixtures. Plugins are outside the contract: a message can hold
+  its entry's own values, so `apply_transformers` gives them a deep copy. Handouts were deep copies until deep-copying 22k
   entries measured 243 ms a handout, three a tick, against 34 ms shallow.
 
 Held to byte-identity with the store disabled, over repeated appends on a

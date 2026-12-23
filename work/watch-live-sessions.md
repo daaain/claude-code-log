@@ -257,7 +257,8 @@ Pydantic model per row. A normal session (13 MB) cost **0.63 s**. Landed
 on `watch-tick-diary`: one model per file in `get_file_states`, the
 session file map read only for the sessions asked about, no sub-agent
 scan on a silent load, shallow store handouts (item 9, by a contract
-instead of by making the mutators copy), one `vm_stat` fork a tick.
+instead of by making the mutators copy; plugins, which can't be held to
+one, get a deep copy of each message), one `vm_stat` fork a tick.
 Now **4.2 s** and **0.40 s**. What is left on the big session is item 11
 (2.35 s of the 4.2) and the sub-agent reload; item 10 would save at most
 0.24 s.

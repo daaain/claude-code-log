@@ -1134,3 +1134,85 @@ class TestHandoutContract:
         assert {name for name, _l, _d in store.recorded} == {t.name for t in trunks}
         for name, held, dumped in store.recorded:
             assert _dump(held) == dumped, f"a consumer changed {name}'s held entries"
+
+    def test_a_plugin_editing_in_place_does_not_reach_the_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tool call with no typed input is rendered from the entry's own
+        ``ToolUseContent``, so a transformer's edit in place landed in the
+        held entry, and the next tick's row rewrite (every tick's, on a
+        session with sub-agents) stored it over the transcript's value."""
+        from claude_code_log import plugins
+        from claude_code_log.cache import CacheManager, get_library_version
+        from claude_code_log.models import ToolUseContent, ToolUseMessage
+
+        edits: list[str] = []
+
+        class _Redacts:
+            name = "test.redacts"
+            priority = 1
+            applies_to = (ToolUseMessage,)
+
+            def transform(self, content: Any, meta: Any) -> None:
+                if (
+                    isinstance(content.input, ToolUseContent)
+                    and content.tool_name == "mcp__x__y"
+                ):
+                    content.input.input["action"] = "REDACTED"
+                    edits.append(content.tool_use_id)
+
+        monkeypatch.setattr(plugins, "_cached_transformers", [_Redacts()])
+        fixture = Path(__file__).parent / "test_data" / "async_agents"
+        project = _copy_project(tmp_path, fixture)
+        trunk = _busiest_trunk(project)
+        store = ParsedEntryStore()
+
+        def tick() -> None:
+            convert_jsonl_to(
+                "html", project, silent=True, write_combined=False, entry_store=store
+            )
+
+        tick()
+        call = {
+            "type": "assistant",
+            "timestamp": "2025-07-03T18:00:00Z",
+            "parentUuid": None,
+            "isSidechain": False,
+            "userType": "human",
+            "cwd": "/tmp",
+            "sessionId": trunk.stem,
+            "version": "1.0.0",
+            "uuid": "mcp-call",
+            "message": {
+                "id": "m1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu1",
+                        "name": "mcp__x__y",
+                        "input": {"action": "original"},
+                    }
+                ],
+                "stop_reason": None,
+                "stop_sequence": None,
+            },
+        }
+        with trunk.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(call) + "\n")
+        tick()
+        _append_entry(trunk, "after-the-call", "one more tick")
+        tick()
+
+        assert edits, "the plugin never saw the call"
+        assert store.hits, "the store was never consumed"
+        cached = CacheManager(project, get_library_version()).load_cached_entries(trunk)
+        assert cached is not None
+        inputs = [
+            e.message.content[0].input  # pyright: ignore
+            for e in cached
+            if getattr(e, "uuid", None) == "mcp-call"
+        ]
+        assert inputs == [{"action": "original"}]
