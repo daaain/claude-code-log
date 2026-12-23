@@ -27,7 +27,8 @@ The default `Task` flavor: synchronous, sidechain entries from
 `_relocate_subagent_blocks`, the agent's final answer surfaces at the
 spawn position via `_cleanup_sidechain_duplicates` (drops the duplicate
 last sub-assistant from the sidechain so the answer doesn't appear
-twice).
+twice). Entries filed under the dropped one stay: after parallel calls
+the answer can load ahead of some of them.
 
 Issue [#79](https://github.com/daaain/claude-code-log/issues/79)
 captures the remaining work — the prompt-hash fallback in
@@ -120,7 +121,8 @@ identification and tree building. For every Task tool_result whose
   and [§ 9](minimal-theme.md#9-compact-spawn-rows-and-other-polish-p7c-p8).
 - **Sidechain dedup (HOOK/TOOL only):** when the last sub-assistant
   text matches the notification's `result_text`, drops the duplicate
-  from the sidechain tree. No-op at AGENT (sidechain already gone).
+  from the sidechain tree and keeps the entries filed under it. No-op at
+  AGENT (sidechain already gone).
 
 At `RenderingDepth.AGENT` the format-specific renderers honor the flag
 by **ghosting** the duplicate notification — `format_TaskNotificationMessage`
