@@ -22,6 +22,7 @@ this keeps the test file useful even when the fixture isn't installed.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional, cast
 from unittest.mock import MagicMock
@@ -674,6 +675,43 @@ class TestApplyTransformersIsolation:
         assert "edited" in repr(result)
         assert "edited" not in repr(held), "the edit reached the transcript entry"
         assert result.meta is message.meta
+
+    def test_a_message_nested_too_deep_to_copy_skips_the_transformers(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Transcript JSON is untrusted, and ``deepcopy`` recurses per level.
+        The built-in transformers apply to every tool call, so without a
+        fallback one deep input ended the conversion, plugins or none."""
+        import claude_code_log.plugins as plugins
+
+        class _MustNotRun:
+            name = "test.must-not-run"
+            priority = 100
+            applies_to = (ToolUseMessage,)
+
+            def transform(self, content, meta):
+                raise AssertionError("given a message that wasn't copied")
+
+        monkeypatch.setattr(plugins, "_cached_transformers", [_MustNotRun()])
+        nested: Any = "leaf"
+        for _ in range(sys.getrecursionlimit()):
+            nested = {"k": nested}
+        call = ToolUseContent(
+            type="tool_use", id="t1", name="mcp__x__y", input={"k": nested}
+        )
+        message = ToolUseMessage(
+            MessageMeta.empty("u1"),
+            input=call,
+            tool_use_id="t1",
+            tool_name="mcp__x__y",
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = apply_transformers(message, message.meta)
+
+        assert result is message
+        assert "nested too deep" in caplog.text
+        assert "transform() raised" not in caplog.text
 
     def test_a_message_no_transformer_applies_to_is_not_copied(
         self, monkeypatch: pytest.MonkeyPatch

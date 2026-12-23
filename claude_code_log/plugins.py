@@ -284,7 +284,8 @@ def apply_transformers(
     applies, and that copy goes on from there. The candidate can hold the
     transcript entry's own values, which ``watch`` keeps between ticks and
     writes back to the cache (``entry_store.py``): an edit in place shows
-    in the rendered message and stops there.
+    in the rendered message and stops there. A message nested too deep
+    to copy skips the transformers and renders as it is.
 
     Two defensive surfaces protect downstream code from misbehaving plugins:
 
@@ -306,7 +307,16 @@ def apply_transformers(
             continue
         if not copied:
             # The meta is the message's own, built for it: shared, not copied.
-            candidate = copy.deepcopy(candidate, {id(candidate.meta): candidate.meta})
+            memo = {id(candidate.meta): candidate.meta}
+            try:
+                candidate = copy.deepcopy(candidate, memo)
+            except RecursionError:
+                logger.warning(
+                    "message %s: %s nested too deep to copy; skipping plugins",
+                    candidate.meta.uuid,
+                    type(candidate).__name__,
+                )
+                return candidate
             copied = True
         try:
             replacement = transformer.transform(candidate, meta)
