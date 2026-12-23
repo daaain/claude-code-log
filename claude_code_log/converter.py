@@ -1465,8 +1465,11 @@ def load_directory_transcripts(
     _integrate_agent_entries(all_messages)
 
     # Collect UUIDs from unloaded subagent files (e.g. aprompt_suggestion
-    # agents never referenced via agentId) to suppress orphan warnings
-    unloaded_sidechain_uuids = _scan_sidechain_uuids(directory_path)
+    # agents never referenced via agentId) to suppress orphan warnings.
+    # A silent load raises none, so it skips reading those files.
+    unloaded_sidechain_uuids: set[str] = (
+        set() if silent else _scan_sidechain_uuids(directory_path)
+    )
 
     # Build DAG and traverse (entries grouped by session, depth-first).
     # Cycle / multi-root / orphan warnings are suppressed under silent
@@ -1660,7 +1663,7 @@ def _load_stale_session_transcripts(
     if sidecar is None:
         return None
 
-    file_map = cache_manager.get_session_file_map()
+    file_map = cache_manager.get_session_file_map(stale_session_ids)
     needed_files = _resolve_session_source_files(
         directory_path, file_map, stale_session_ids, strict=False
     )
@@ -1836,8 +1839,13 @@ def _load_sessions_partial(
     # set (dropped dedup losers whose winner isn't loaded, cross-session
     # attachment points) plus the loaded sessions' own unreferenced
     # subagent files. Over-suppression only quiets a warning; it never
-    # changes output.
-    suppression = _scan_sidechain_uuids(directory_path, [f.stem for f in trunk_files])
+    # changes output — and a silent load raises none, so it skips
+    # reading every sub-agent file of the loaded sessions.
+    suppression: set[str] = (
+        set()
+        if silent
+        else _scan_sidechain_uuids(directory_path, [f.stem for f in trunk_files])
+    )
     suppression |= dropped_uuids - surviving_uuids
     suppression |= {
         attachment
@@ -4698,9 +4706,8 @@ def _incremental_cache_refresh(
 
     with cache_manager.batch():
         # Old identity state must be captured before the parse replaces
-        # each file's rows; the old file map likewise (pre-009 check).
+        # each file's rows; the old session rows likewise (pre-009 check).
         old_states = cache_manager.get_file_states(modified_names)
-        old_file_map = cache_manager.get_session_file_map()
         old_rows = cache_manager.get_all_session_rows()
 
         def image_bytes_after(path: Path) -> int:
@@ -4827,11 +4834,30 @@ def _incremental_cache_refresh(
                 closure |= {_trunk(t) for t in j[1]}
                 native_junction_uuids.add(u)
 
+        # Only the closure's sessions are resolved, so only theirs are read.
+        file_map = cache_manager.get_session_file_map(sorted(closure))
+
         # Pre-009 caches lack hidden rows: a closure session with prior
         # entries but no row has an unknown old contribution — decline
         # (the full refresh backfills). Genuinely new sessions are fine.
+        # It had prior entries if a modified file's old rows held it, or
+        # if another trunk file holds it now: the parse rewrote only the
+        # modified files and their sub-agent files, and a trunk's rows
+        # carry its sub-agents' spliced entries, so a session an agent
+        # file names is named by its trunk file too.
+        old_sessions: set[str] = set()
+        for state in old_states.values():
+            old_sessions |= state.sessions
+        modified_set = set(modified_names)
         for sid in closure:
-            if sid not in old_rows and sid in old_file_map:
+            if sid in old_rows:
+                continue
+            other_trunks = {
+                name
+                for name in file_map.get(sid, set())
+                if not name.startswith("agent-") and name not in modified_set
+            }
+            if sid in old_sessions or other_trunks:
                 return False
 
         # Resolve the closure to files (strict: an archived dedup
@@ -4839,7 +4865,6 @@ def _incremental_cache_refresh(
         # metadata (summaries by leafUuid, ai-titles by session) for
         # closure sessions, so the partial metadata view matches the
         # full one.
-        file_map = cache_manager.get_session_file_map()
         needed = _resolve_session_source_files(
             project_dir, file_map, sorted(closure), strict=True
         )

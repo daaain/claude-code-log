@@ -751,6 +751,33 @@ Pages purgeable:                           1000.
         monkeypatch.setattr(render_pool_module.sys, "platform", "linux")
         assert render_pool_module._darwin_available_bytes() is None
 
+    def test_a_reading_is_reused_for_a_moment(self, monkeypatch):
+        """A watch tick asks up to three times within a second, and each
+        ask forked ``vm_stat``: free memory does not move on that scale."""
+        import subprocess
+
+        runs: list[None] = []
+
+        def fake_run(args, **kwargs):
+            runs.append(None)
+            return subprocess.CompletedProcess(args, 0, self.APPLE_SILICON, "")
+
+        clock = [1000.0]
+        monkeypatch.setattr(render_pool_module.sys, "platform", "darwin")
+        monkeypatch.setattr(render_pool_module.subprocess, "run", fake_run)
+        monkeypatch.setattr(render_pool_module.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(render_pool_module, "_vm_stat_reading", None)
+        probe = render_pool_module._darwin_available_bytes
+
+        first = probe()
+        clock[0] += render_pool_module.VM_STAT_REUSE_SECONDS / 2
+        assert probe() == first == _parse_vm_stat(self.APPLE_SILICON)
+        assert len(runs) == 1
+
+        clock[0] += render_pool_module.VM_STAT_REUSE_SECONDS
+        probe()
+        assert len(runs) == 2
+
 
 class TestWindowsMemoryProbe:
     """Windows has no /proc/meminfo and no os.sysconf at all.

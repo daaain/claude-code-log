@@ -22,8 +22,9 @@ this keeps the test file useful even when the fixture isn't installed.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -32,6 +33,10 @@ from claude_code_log.models import (
     MessageContent,
     MessageMeta,
     TextContent,
+    ToolResultContent,
+    ToolResultMessage,
+    ToolUseContent,
+    ToolUseMessage,
     UserTextMessage,
 )
 from claude_code_log.plugins import (
@@ -592,10 +597,139 @@ class TestApplyTransformersExceptionSafety:
             with caplog.at_level(logging.WARNING):
                 msg = UserTextMessage(meta=MessageMeta.empty(), items=[])
                 result = apply_transformers(msg, msg.meta)
-            assert result is msg  # passed through
+            assert result == msg  # passed through
             assert "transform()" in caplog.text or "transform" in caplog.text
         finally:
             reset_cache()
+
+
+class TestApplyTransformersIsolation:
+    """A transformer works on a copy of the message.
+
+    A message's values can be the transcript entry's own (a tool call
+    without a typed input, a result's content list, a prompt's items),
+    and under ``watch`` the entry's values are the entry store's, which
+    the next tick writes back to the cache. So an edit in place must
+    reach the page and nothing else.
+    """
+
+    @staticmethod
+    def _entry_values() -> dict[str, tuple[MessageContent, Any]]:
+        """Per message type: a message, and the entry's value it holds."""
+        meta = MessageMeta.empty("u1")
+        call = ToolUseContent(
+            type="tool_use", id="t1", name="mcp__x__y", input={"k": ["original"]}
+        )
+        result = ToolResultContent(
+            type="tool_result",
+            tool_use_id="t1",
+            content=[{"type": "text", "text": "original"}],
+        )
+        text = TextContent(type="text", text="original")
+        return {
+            "tool_use": (
+                ToolUseMessage(
+                    meta, input=call, tool_use_id="t1", tool_name="mcp__x__y"
+                ),
+                call,
+            ),
+            "tool_result": (
+                ToolResultMessage(meta, tool_use_id="t1", output=result),
+                result,
+            ),
+            "user_text": (UserTextMessage(meta, items=[text]), text),
+        }
+
+    @staticmethod
+    def _edit(content: Any) -> None:
+        if isinstance(content, ToolUseMessage):
+            cast(ToolUseContent, content.input).input["k"][0] = "edited"
+        elif isinstance(content, ToolResultMessage):
+            cast(Any, content.output).content[0]["text"] = "edited"
+        else:
+            content.items[0].text = "edited"
+
+    @pytest.mark.parametrize("kind", ["tool_use", "tool_result", "user_text"])
+    @pytest.mark.parametrize("returns", ["the message", "None"])
+    def test_an_edit_in_place_reaches_the_message_but_not_the_entry(
+        self, kind: str, returns: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import claude_code_log.plugins as plugins
+
+        edit = self._edit
+
+        class _EditsInPlace:
+            name = "test.edits-in-place"
+            priority = 100
+            applies_to = (ToolUseMessage, ToolResultMessage, UserTextMessage)
+
+            def transform(self, content, meta):
+                edit(content)
+                return content if returns == "the message" else None
+
+        monkeypatch.setattr(plugins, "_cached_transformers", [_EditsInPlace()])
+        message, held = self._entry_values()[kind]
+
+        result = apply_transformers(message, message.meta)
+
+        assert "edited" in repr(result)
+        assert "edited" not in repr(held), "the edit reached the transcript entry"
+        assert result.meta is message.meta
+
+    def test_a_message_nested_too_deep_to_copy_skips_the_transformers(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Transcript JSON is untrusted, and ``deepcopy`` recurses per level.
+        The built-in transformers apply to every tool call, so without a
+        fallback one deep input ended the conversion, plugins or none."""
+        import claude_code_log.plugins as plugins
+
+        class _MustNotRun:
+            name = "test.must-not-run"
+            priority = 100
+            applies_to = (ToolUseMessage,)
+
+            def transform(self, content, meta):
+                raise AssertionError("given a message that wasn't copied")
+
+        monkeypatch.setattr(plugins, "_cached_transformers", [_MustNotRun()])
+        nested: Any = "leaf"
+        for _ in range(sys.getrecursionlimit()):
+            nested = {"k": nested}
+        call = ToolUseContent(
+            type="tool_use", id="t1", name="mcp__x__y", input={"k": nested}
+        )
+        message = ToolUseMessage(
+            MessageMeta.empty("u1"),
+            input=call,
+            tool_use_id="t1",
+            tool_name="mcp__x__y",
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = apply_transformers(message, message.meta)
+
+        assert result is message
+        assert "nested too deep" in caplog.text
+        assert "transform() raised" not in caplog.text
+
+    def test_a_message_no_transformer_applies_to_is_not_copied(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import claude_code_log.plugins as plugins
+
+        class _OtherType:
+            name = "test.other-type"
+            priority = 100
+            applies_to = (ToolUseMessage,)
+
+            def transform(self, content, meta):
+                raise AssertionError("not its type")
+
+        monkeypatch.setattr(plugins, "_cached_transformers", [_OtherType()])
+        message = UserTextMessage(meta=MessageMeta.empty(), items=[])
+
+        assert apply_transformers(message, message.meta) is message
 
 
 class TestApplyTransformersReturnTypeEnforcement:
@@ -622,7 +756,7 @@ class TestApplyTransformersReturnTypeEnforcement:
             with caplog.at_level(logging.WARNING):
                 msg = UserTextMessage(meta=MessageMeta.empty(), items=[])
                 result = apply_transformers(msg, msg.meta)
-            assert result is msg
+            assert result == msg
             assert "non-MessageContent" in caplog.text
         finally:
             reset_cache()
@@ -650,7 +784,7 @@ class TestApplyTransformersReturnTypeEnforcement:
             with caplog.at_level(logging.WARNING):
                 msg = UserTextMessage(meta=MessageMeta.empty(), items=[])
                 result = apply_transformers(msg, msg.meta)
-            assert result is msg
+            assert result == msg
             assert "applies_to" in caplog.text
         finally:
             reset_cache()
