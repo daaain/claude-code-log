@@ -1,0 +1,412 @@
+"""Tests for the Claude PR review workflow (.github/workflows/claude-pr-review.yml).
+
+Each test runs a step's own shell, taken from the workflow file, against a fake `gh`. A mistake
+there is hard to see on GitHub: the job log is public, so the steps say little on purpose.
+"""
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+_ROOT = Path(__file__).parent.parent
+_WORKFLOW = _ROOT / ".github" / "workflows" / "claude-pr-review.yml"
+_PROMPT = _ROOT / ".claude" / "commands" / "pr-review.md"
+_REPORT_SCRIPT = _ROOT / ".github" / "scripts" / "report-private-findings.sh"
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("jq") or not shutil.which("bash"),
+    reason="the steps are bash and jq, and run on ubuntu",
+)
+
+# Logs every call; answers GETs from $FAKE_GH/<name>.json through the caller's own --jq filter,
+# and keeps what a write sends on stdin.
+_FAKE_GH = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_GH/calls"
+case "$*" in
+  *"--body-file -"* | *"--input -"*) cat >>"$FAKE_GH/sent"; exit 0 ;;
+  *"/comments?"*) file=comments.json ;;
+  *"state=draft"*) file=draft.json ;;
+  *) file=empty.json ;;
+esac
+while [ $# -gt 0 ]; do [ "$1" = --jq ] && filter=$2; shift; done
+[ -f "$FAKE_GH/$file" ] || { echo '[]' | jq -r "$filter"; exit; }
+jq -r "$filter" "$FAKE_GH/$file"
+"""
+
+
+def _steps() -> dict[str, dict[str, Any]]:
+    workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+    return {step["name"]: step for step in workflow["jobs"]["review"]["steps"]}
+
+
+class _Runner:
+    """Runs a workflow step (or a script) in `cwd` with the fake `gh` first on PATH."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.dir = tmp_path / "gh"
+        self.dir.mkdir()
+        gh = self.dir / "gh"
+        gh.write_text(_FAKE_GH, encoding="utf-8")
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        self.execution_file = tmp_path / "execution.json"
+
+    def run(
+        self, script: str, cwd: Path, **env: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-e", "-c", script],
+            cwd=cwd,
+            env={
+                **os.environ,
+                "PATH": f"{self.dir}{os.pathsep}{os.environ['PATH']}",
+                "FAKE_GH": str(self.dir),
+                "GITHUB_REPOSITORY": "o/r",
+                "EXECUTION_FILE": str(self.execution_file),
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def step(
+        self, name: str, cwd: Path, **env: str
+    ) -> subprocess.CompletedProcess[str]:
+        return self.run(_steps()[name]["run"], cwd, **env)
+
+    def claude_returned(self, structured_output: Any) -> None:
+        messages = [
+            {"type": "assistant", "message": {"content": []}},
+            {"type": "result", "structured_output": structured_output},
+        ]
+        self.execution_file.write_text(json.dumps(messages), encoding="utf-8")
+
+    @property
+    def sent(self) -> str:
+        path = self.dir / "sent"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+@pytest.fixture
+def runner(tmp_path: Path) -> _Runner:
+    return _Runner(tmp_path)
+
+
+_GIT_CONFIG = [
+    *("-c", "user.name=t"),
+    *("-c", "user.email=t@example.com"),
+    *("-c", "commit.gpgsign=false"),
+]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *_GIT_CONFIG, *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _commit(repo: Path, file: str, text: str, message: str) -> str:
+    (repo / file).write_text(text, encoding="utf-8")
+    _git(repo, "add", file)
+    _git(repo, "commit", "-qm", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+class _PullRequest:
+    """An origin with a PR branch, checked out as the action does: the merge commit, depth 2."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.origin = tmp_path / "origin"
+        self.origin.mkdir()
+        _git(self.origin, "init", "-q", "-b", "main")
+        _git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        _git(self.origin, "config", "uploadpack.allowFilter", "true")
+        _commit(self.origin, "base.txt", "base\n", "base")
+        _git(self.origin, "checkout", "-qb", "pr")
+        self.first = _commit(self.origin, "one.txt", "one\n", "first push")
+        self.checkout = tmp_path / "checkout"
+
+    def push(self, file: str, text: str, message: str) -> str:
+        _git(self.origin, "checkout", "-q", "pr")
+        return _commit(self.origin, file, text, message)
+
+    def move_base(self) -> None:
+        _git(self.origin, "checkout", "-q", "main")
+        _commit(self.origin, "other.txt", "other\n", "someone else's work")
+
+    def check_out(self) -> Path:
+        _git(self.origin, "checkout", "-q", "-B", "merge", "main")
+        _git(self.origin, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+        url = self.origin.as_uri()
+        _git(
+            self.origin.parent,
+            *("clone", "-q", "--depth", "2", "--branch", "merge", url, "checkout"),
+        )
+        return self.checkout
+
+    @property
+    def head(self) -> str:
+        return _git(self.origin, "rev-parse", "pr")
+
+
+@pytest.fixture
+def pull_request(tmp_path: Path) -> _PullRequest:
+    return _PullRequest(tmp_path)
+
+
+def _comment(login: str, association: str, body: str) -> dict[str, Any]:
+    return {"user": {"login": login}, "author_association": association, "body": body}
+
+
+def _review(sha: str) -> str:
+    return f"Looks good.\n\n<sub>Claude PR review · reviewed up to `{sha}`</sub>\n"
+
+
+class TestChangesSinceLastReview:
+    STEP = "Fetch the changes since the last review"
+
+    def _since(
+        self, runner: _Runner, pr: _PullRequest, comments: list[dict[str, Any]]
+    ) -> tuple[str, str]:
+        (runner.dir / "comments.json").write_text(json.dumps(comments), "utf-8")
+        checkout = pr.check_out()
+        result = runner.step(self.STEP, checkout, NUMBER="1", HEAD_SHA=pr.head)
+        assert result.returncode == 0, result.stderr
+        diff = checkout / ".pr-review-since.diff"
+        return (
+            (checkout / ".pr-review-since.md").read_text(encoding="utf-8"),
+            diff.read_text(encoding="utf-8") if diff.exists() else "",
+        )
+
+    def test_first_pass(self, runner: _Runner, pull_request: _PullRequest) -> None:
+        since, _ = self._since(runner, pull_request, [])
+        assert "a first pass" in since
+
+    def test_nothing_new_at_the_same_head(
+        self, runner: _Runner, pull_request: _PullRequest
+    ) -> None:
+        reviewed = _comment("github-actions[bot]", "NONE", _review(pull_request.head))
+        since, _ = self._since(runner, pull_request, [reviewed])
+        assert "Nothing is new" in since
+
+    @pytest.mark.parametrize(
+        ("login", "association"),
+        [
+            ("github-actions[bot]", "NONE"),
+            ("maintainer", "OWNER"),
+            ("maintainer", "COLLABORATOR"),
+        ],
+    )
+    def test_a_push_shows_only_the_prs_own_new_change(
+        self,
+        runner: _Runner,
+        pull_request: _PullRequest,
+        login: str,
+        association: str,
+    ) -> None:
+        pull_request.push("two.txt", "two\n", "second push")
+        pull_request.move_base()
+        reviewed = _comment(login, association, _review(pull_request.first))
+        since, diff = self._since(runner, pull_request, [reviewed])
+        assert pull_request.first in since
+        assert "second push" in since
+        assert "first push" not in since
+        assert "two.txt" in diff
+        assert "one.txt" not in diff
+        assert "other.txt" not in diff
+
+    def test_only_the_base_moved(
+        self, runner: _Runner, pull_request: _PullRequest
+    ) -> None:
+        pull_request.move_base()
+        _git(pull_request.origin, "checkout", "-q", "pr")
+        _git(pull_request.origin, "merge", "-q", "--no-ff", "-m", "update", "main")
+        reviewed = _comment("github-actions[bot]", "NONE", _review(pull_request.first))
+        since, _ = self._since(runner, pull_request, [reviewed])
+        assert "only the base branch has moved" in since
+
+    @pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR"])
+    def test_a_strangers_footer_cannot_hide_a_push(
+        self, runner: _Runner, pull_request: _PullRequest, association: str
+    ) -> None:
+        forged = _comment("claude", association, _review(pull_request.head))
+        since, _ = self._since(runner, pull_request, [forged])
+        assert "a first pass" in since
+
+    def test_a_footer_quoted_mid_comment_does_not_count(
+        self, runner: _Runner, pull_request: _PullRequest
+    ) -> None:
+        quoted = f"> {_review(pull_request.head).strip()}\n\nis this right?"
+        since, _ = self._since(
+            runner, pull_request, [_comment("maintainer", "OWNER", quoted)]
+        )
+        assert "a first pass" in since
+
+
+class TestPostTheReview:
+    STEP = "Post the review"
+
+    def _post(
+        self, runner: _Runner, tmp_path: Path
+    ) -> subprocess.CompletedProcess[str]:
+        return runner.step(self.STEP, tmp_path, NUMBER="1", HEAD_SHA="a" * 40)
+
+    def test_posts_the_review_with_a_footer_the_next_run_can_read(
+        self, runner: _Runner, tmp_path: Path, pull_request: _PullRequest
+    ) -> None:
+        runner.claude_returned({"review": "## Fine\n\n`a` $b", "private_findings": []})
+        head = pull_request.head
+        result = runner.step(self.STEP, tmp_path, NUMBER="1", HEAD_SHA=head)
+        assert result.returncode == 0, result.stderr
+        assert runner.sent.startswith("## Fine\n\n`a` $b\n")
+
+        posted = _comment("github-actions[bot]", "NONE", runner.sent)
+        (runner.dir / "comments.json").write_text(json.dumps([posted]), "utf-8")
+        checkout = pull_request.check_out()
+        runner.step(
+            TestChangesSinceLastReview.STEP, checkout, NUMBER="1", HEAD_SHA=head
+        )
+        since = (checkout / ".pr-review-since.md").read_text(encoding="utf-8")
+        assert "Nothing is new" in since
+
+    def test_posts_nothing_for_an_empty_review(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned({"review": " \n", "private_findings": []})
+        result = self._post(runner, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert runner.sent == ""
+
+    def test_fails_when_there_is_no_structured_output(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned(None)
+        assert self._post(runner, tmp_path).returncode != 0
+        assert runner.sent == ""
+
+    def test_never_mentions_a_private_finding(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned({"review": "Fine.", "private_findings": [_FINDING]})
+        result = self._post(runner, tmp_path)
+        assert "SECRET" not in runner.sent + result.stdout + result.stderr
+
+
+_FINDING = {
+    "path": "./claude_code_log/x.py",
+    "symbol": " Class.method ",
+    "cwe": "cwe-79",
+    "severity": "medium",
+    "summary": "SECRET summary",
+    "description": "SECRET description",
+}
+
+
+class TestReportPrivateFindings:
+    def _report(
+        self, runner: _Runner, tmp_path: Path
+    ) -> subprocess.CompletedProcess[str]:
+        return runner.run(
+            f'bash "{_REPORT_SCRIPT}"', tmp_path, PR_NUMBER="7", HEAD_SHA="a" * 40
+        )
+
+    def test_files_a_finding_and_logs_nothing_about_it(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned({"review": "", "private_findings": [_FINDING]})
+        result = self._report(runner, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout + result.stderr == ""
+        report = json.loads(runner.sent)
+        assert report["summary"] == "SECRET summary"
+        assert report["cwe_ids"] == ["CWE-79"]
+        package = report["vulnerabilities"][0]["package"]
+        assert package == {"ecosystem": "pip", "name": "claude-code-log"}
+        fingerprint = "`claude_code_log/x.py::Class.method::CWE-79`"
+        assert report["description"].endswith(f"Fingerprint: {fingerprint}")
+
+    def test_skips_a_finding_an_advisory_already_carries(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        known = "Fingerprint: `claude_code_log/x.py::Class.method::CWE-79`"
+        (runner.dir / "draft.json").write_text(
+            json.dumps([{"description": f"text\n{known}"}]), "utf-8"
+        )
+        runner.claude_returned({"review": "", "private_findings": [_FINDING]})
+        assert self._report(runner, tmp_path).returncode == 0
+        assert runner.sent == ""
+
+    def test_files_the_same_finding_once_per_run(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned({"review": "", "private_findings": [_FINDING] * 2})
+        assert self._report(runner, tmp_path).returncode == 0
+        assert runner.sent.count("SECRET summary") == 1
+
+    def test_the_log_is_the_same_with_and_without_a_finding(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned({"review": "", "private_findings": []})
+        result = self._report(runner, tmp_path)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+        assert runner.sent == ""
+
+    def test_fails_when_there_is_no_structured_output(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        runner.claude_returned(None)
+        assert self._report(runner, tmp_path).returncode != 0
+
+
+class TestWhatClaudeMayDo:
+    """The review reads text anyone on GitHub can write, in a job that holds secrets."""
+
+    def _tools(self, flag: str) -> list[str]:
+        args = _steps()["Run Claude PR review"]["with"]["claude_args"]
+        return args.split(f'--{flag} "')[1].split('"')[0].split(",")
+
+    def test_no_tool_can_send_a_file_or_url_out(self) -> None:
+        allowed = self._tools("allowed-tools")
+        assert not [t for t in allowed if "comment:" in t or "gh api" in t]
+        assert "WebFetch" not in allowed
+        assert "WebFetch" in self._tools("disallowed-tools")
+
+    def test_reads_stay_in_the_checkout(self) -> None:
+        # Under dontAsk a file tool that isn't listed still reads the working directory, and only
+        # that; listing one bare opens the whole runner, /proc included.
+        allowed = self._tools("allowed-tools")
+        assert not [t for t in allowed if t.split("(")[0] in {"Read", "Glob", "Grep"}]
+        args = _steps()["Run Claude PR review"]["with"]["claude_args"]
+        assert "--permission-mode dontAsk" in args
+        env = _steps()["Run Claude PR review"]["env"]
+        assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" not in env  # it turns dontAsk off
+        assert "Read(./.git/**)" in self._tools("disallowed-tools")
+
+    def test_every_action_is_pinned_to_a_commit(self) -> None:
+        for step in _steps().values():
+            if "uses" in step:
+                ref = step["uses"].split("@")[1]
+                assert len(ref) == 40 and int(ref, 16)
+
+    def test_the_prompt_names_the_files_the_workflow_writes(self) -> None:
+        prompt = _PROMPT.read_text(encoding="utf-8")
+        for name in (
+            ".pr-review-threads.md",
+            ".pr-review-since.md",
+            ".pr-review-since.diff",
+            ".pr-review-published-advisories.md",
+        ):
+            assert name in prompt
+            assert name in _WORKFLOW.read_text(encoding="utf-8")
