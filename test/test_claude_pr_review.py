@@ -43,9 +43,12 @@ jq -r "$filter" "$FAKE_GH/$file"
 """
 
 
+def _job() -> dict[str, Any]:
+    return yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["review"]
+
+
 def _steps() -> dict[str, dict[str, Any]]:
-    workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
-    return {step["name"]: step for step in workflow["jobs"]["review"]["steps"]}
+    return {step["name"]: step for step in _job()["steps"]}
 
 
 class _Runner:
@@ -81,7 +84,7 @@ class _Runner:
     def step(
         self, name: str, cwd: Path, **env: str
     ) -> subprocess.CompletedProcess[str]:
-        return self.run(_steps()[name]["run"], cwd, **env)
+        return self.run(_steps()[name]["run"], cwd, **{**_job().get("env", {}), **env})
 
     def claude_returned(self, structured_output: Any) -> None:
         messages = [
@@ -260,10 +263,10 @@ class TestPostTheReview:
     STEP = "Post the review"
 
     def _post(
-        self, runner: _Runner, tmp_path: Path, filing: str = "success"
+        self, runner: _Runner, tmp_path: Path, filed: str = "true"
     ) -> subprocess.CompletedProcess[str]:
         return runner.step(
-            self.STEP, tmp_path, NUMBER="1", HEAD_SHA="a" * 40, FILING=filing
+            self.STEP, tmp_path, NUMBER="1", HEAD_SHA="a" * 40, FILED=filed
         )
 
     def test_posts_the_review_with_a_footer_the_next_run_can_read(
@@ -272,7 +275,7 @@ class TestPostTheReview:
         runner.claude_returned({"review": "## Fine\n\n`a` $b", "private_findings": []})
         head = pull_request.head
         result = runner.step(
-            self.STEP, tmp_path, NUMBER="1", HEAD_SHA=head, FILING="success"
+            self.STEP, tmp_path, NUMBER="1", HEAD_SHA=head, FILED="true"
         )
         assert result.returncode == 0, result.stderr
         assert runner.sent.startswith("## Fine\n\n`a` $b\n")
@@ -286,25 +289,28 @@ class TestPostTheReview:
         since = (checkout / ".pr-review-since.md").read_text(encoding="utf-8")
         assert "Nothing is new" in since
 
-    # "skipped" is what a failed token mint leaves behind.
-    @pytest.mark.parametrize("filing", ["failure", "skipped", "cancelled", ""])
+    # Claude's own text may end with a footer, which mustn't stand in for the workflow's.
+    @pytest.mark.parametrize("own_footer", [False, True])
     def test_leaves_the_push_to_the_next_run_when_filing_did_not_finish(
         self,
         runner: _Runner,
         tmp_path: Path,
         pull_request: _PullRequest,
-        filing: str,
+        own_footer: bool,
     ) -> None:
-        runner.claude_returned({"review": "Fine.", "private_findings": [_FINDING]})
-        result = self._post(runner, tmp_path, filing)
+        head = "a" * 40
+        review = _review(head) if own_footer else "Fine."
+        runner.claude_returned({"review": review, "private_findings": [_FINDING]})
+        result = self._post(runner, tmp_path, filed="")
         assert result.returncode == 0, result.stderr
-        assert runner.sent.startswith("Fine.")
+        assert runner.sent.startswith(review.strip())
+        assert "SECRET" not in runner.sent + result.stdout + result.stderr
 
         posted = _comment("github-actions[bot]", "NONE", runner.sent)
         (runner.dir / "comments.json").write_text(json.dumps([posted]), "utf-8")
         checkout = pull_request.check_out()
         runner.step(
-            TestChangesSinceLastReview.STEP, checkout, NUMBER="1", HEAD_SHA="a" * 40
+            TestChangesSinceLastReview.STEP, checkout, NUMBER="1", HEAD_SHA=head
         )
         since = (checkout / ".pr-review-since.md").read_text(encoding="utf-8")
         assert "a first pass" in since
@@ -317,8 +323,8 @@ class TestPostTheReview:
         filing = steps["File private findings"]
         assert names.index("File private findings") < names.index(self.STEP)
         assert (
-            steps[self.STEP]["env"]["FILING"]
-            == f"${{{{ steps.{filing['id']}.outcome }}}}"
+            steps[self.STEP]["env"]["FILED"]
+            == f"${{{{ steps.{filing['id']}.outputs.filed }}}}"
         )
         assert "!cancelled()" in steps[self.STEP]["if"]  # not skipped by a failure
 
@@ -411,6 +417,80 @@ class TestReportPrivateFindings:
         assert self._report(runner, tmp_path).returncode != 0
 
 
+class TestFilePrivateFindings:
+    """The step around the script: it says `filed` only once the script has finished."""
+
+    def _file(
+        self, runner: _Runner, tmp_path: Path, script: str | None
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        repo = tmp_path / "repo"
+        scripts = repo / ".github" / "scripts"
+        scripts.mkdir(parents=True)
+        _git(repo, "init", "-q", "-b", "main")
+        _commit(repo, "base.txt", "base\n", "base")
+        if script is not None:
+            path = ".github/scripts/report-private-findings.sh"
+            _commit(repo, path, script, "add the script")
+        _commit(repo, "one.txt", "one\n", "the PR")
+        output = tmp_path / "output"
+        output.touch()
+        result = runner.step(
+            "File private findings",
+            repo,
+            RUNNER_TEMP=str(tmp_path),
+            GITHUB_OUTPUT=str(output),
+        )
+        return result, output.read_text(encoding="utf-8")
+
+    def test_says_so_when_filed(self, runner: _Runner, tmp_path: Path) -> None:
+        result, output = self._file(runner, tmp_path, "true\n")
+        assert (result.returncode, output) == (0, "filed=true\n")
+
+    def test_does_not_when_filing_fails(self, runner: _Runner, tmp_path: Path) -> None:
+        result, output = self._file(runner, tmp_path, "exit 1\n")
+        assert result.returncode == 1
+        assert output == ""
+
+    def test_does_not_without_a_script_on_the_base(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        # The same with and without a finding: a job that only failed on one would reveal it.
+        shown = []
+        for number, findings in enumerate([[], [_FINDING]]):
+            runner.claude_returned({"review": "", "private_findings": findings})
+            work = tmp_path / str(number)
+            work.mkdir()
+            result, output = self._file(runner, work, None)
+            assert (result.returncode, output) == (0, "")
+            shown.append(result.stdout)
+        assert shown[0] == shown[1]
+
+
+class TestUsageSummary:
+    def test_names_only_known_tools(self, runner: _Runner, tmp_path: Path) -> None:
+        calls = [
+            {"type": "tool_use", "id": str(i), "name": name}
+            for i, name in enumerate(["Read", "Read", "Bash", "SECRET", "SECRET.b"])
+        ]
+        failed = {"type": "tool_result", "tool_use_id": "3", "is_error": True}
+        messages = [
+            {"type": "assistant", "message": {"content": calls}},
+            {"type": "user", "message": {"content": [failed]}},
+            {"type": "result", "num_turns": 2},
+        ]
+        runner.execution_file.write_text(json.dumps(messages), encoding="utf-8")
+        summary = tmp_path / "summary"
+        result = runner.step(
+            "Usage summary", tmp_path, GITHUB_STEP_SUMMARY=str(summary)
+        )
+        assert result.returncode == 0 and result.stderr == ""
+        text = summary.read_text(encoding="utf-8")
+        assert "SECRET" not in text
+        assert "| Read | 2 | 0 |" in text
+        assert "| Bash | 1 | 0 |" in text
+        assert "| other tool | 2 | 1 |" in text
+
+
 class TestShowRefusedToolCalls:
     """The log is public, and Claude chooses every word of a refused call."""
 
@@ -454,6 +534,12 @@ class TestShowRefusedToolCalls:
             {"tool_name": "SECRET", "tool_input": {}},
         )
         assert shown.splitlines() == ["refused: Read", "refused: other tool"]
+
+    def test_a_malformed_command_is_not_quoted_in_an_error(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        denial = {"tool_name": "Bash", "tool_input": {"command": ["SECRET"]}}
+        assert self._shown(runner, tmp_path, denial) == "refused: Bash: other command"
 
 
 class TestUnpackTheLibraries:

@@ -61,6 +61,13 @@ jobs:
       contents: read
       pull-requests: write
       issues: read
+    env:
+      # The tool names the log and the job summary may show. Both are public, and Claude can make up
+      # a name for a call, so one that isn't here shows as "other tool".
+      KNOWN_TOOLS: >-
+        ["Bash", "Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Agent", "Task", "Skill",
+        "WebFetch", "WebSearch", "ToolSearch", "StructuredOutput",
+        "mcp__github_inline_comment__create_inline_comment"]
 
     steps:
       # Depth 2: the merge commit plus its first parent, the base branch's tip.
@@ -303,7 +310,8 @@ jobs:
       # The script comes from the BASE branch, like the prompt. A token can't push a change to this
       # file without the Workflows permission, but it can change a script, so the PR's own copy
       # would run with the advisory token, which reads unpublished advisories. No fallback to the
-      # PR's copy: a base without the script has nothing to file with.
+      # PR's copy: a base without the script has nothing to file with. That run doesn't fail, and
+      # doesn't say `filed` either, finding or not: failing only on a finding would reveal it.
       - name: File private findings
         id: filing
         if: ${{ !cancelled() && steps.advisory-token.outputs.token != '' }}
@@ -319,11 +327,13 @@ jobs:
             exit 0
           fi
           bash "$script"
+          echo "filed=true" >> "$GITHUB_OUTPUT"
 
       # The footer is added here, so the next run can rely on it, and only once the private
       # findings are filed: it says this push is done, so with the footer already up, a finding
-      # whose filing failed or was cancelled would be lost. Without one the next run covers this
-      # push again.
+      # whose filing failed or was cancelled would be lost. Otherwise the comment ends with a line
+      # that isn't a footer, so the next run covers this push again. It also stops a footer in
+      # Claude's own text from counting, as only one at the very end does.
       # The body goes through a pipe and not an env variable, which the log would print along with
       # the private findings.
       - name: Post the review
@@ -334,7 +344,7 @@ jobs:
           EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
           NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          FILING: ${{ steps.filing.outcome }}
+          FILED: ${{ steps.filing.outputs.filed }}
         run: |
           if ! review=$(jq -er '[.[] | select(.type == "result")] | last
               | .structured_output.review | strings' "$EXECUTION_FILE"); then
@@ -345,8 +355,8 @@ jobs:
             echo "::notice::nothing new to review, so nothing was posted"
             exit 0
           fi
-          footer=
-          if [ "$FILING" = success ]; then
+          footer="<sub>The next review covers this push again.</sub>"
+          if [ "$FILED" = true ]; then
             footer="<sub>Claude PR review · reviewed up to \`$HEAD_SHA\`</sub>"
           else
             echo "::warning::posted without the footer, so the next run covers this push again"
@@ -369,11 +379,9 @@ jobs:
           def sub($xs): (. // "") | known($xs; "") | if . == "" then "" else " " + . end;
           def shape:
             if .tool_name != "Bash" then
-              .tool_name | known(["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Agent",
-                "Task", "Skill", "WebFetch", "WebSearch", "ToolSearch", "StructuredOutput",
-                "mcp__github_inline_comment__create_inline_comment"]; "other tool")
+              .tool_name | known($ENV.KNOWN_TOOLS | fromjson; "other tool")
             else
-              (.tool_input.command // "") as $c
+              ((.tool_input.command | strings) // "") as $c
               | [($c | splits("[;&|<>\n]"))][0]
               | [splits("[[:space:]]+") | select(length > 0)] as $w
               | (($w[0] // "") | known(["gh", "git", "cd", "cat", "ls", "head", "tail", "wc", "grep",
@@ -429,11 +437,12 @@ jobs:
             # A message can be emitted once per content block, so a call counts once by its id; a failure
             # is a tool_result with is_error, matched back to its call.
             jq -r "[$msgs] as \$m
-              | ([\$m[] | select(.type == \"assistant\") | .message.content[]? | select(.type == \"tool_use\")] | unique_by(.id)) as \$uses
+              | ([\$m[] | select(.type == \"assistant\") | .message.content[]? | select(.type == \"tool_use\")] | unique_by(.id)
+                  | map(.name |= (. as \$n | if \$ENV.KNOWN_TOOLS | fromjson | index([\$n]) then \$n else \"other tool\" end))) as \$uses
               | (\$uses | map({key: .id, value: .name}) | from_entries) as \$name
               | ([\$m[] | select(.type == \"user\") | .message.content[]? | select(.type == \"tool_result\" and .is_error == true) | .tool_use_id] | unique | map(\$name[.] // \"?\")) as \$failed
               | [\$uses | group_by(.name)[] | .[0].name as \$t
                  | {tool: \$t, calls: length, failed: ([\$failed[] | select(. == \$t)] | length)}]
               | sort_by(-.calls)[]
-              | \"| \(.tool | gsub(\"[^A-Za-z0-9_.:-]\"; \"?\") | .[:80]) | \(.calls) | \(.failed) |\"" "$EXECUTION_FILE"
+              | \"| \(.tool) | \(.calls) | \(.failed) |\"" "$EXECUTION_FILE"
           } >> "$GITHUB_STEP_SUMMARY" || true
