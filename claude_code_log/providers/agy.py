@@ -1,4 +1,13 @@
-"""Antigravity CLI (agy) session provider."""
+"""Antigravity CLI (agy) session provider.
+
+Antigravity transcripts store structured turn records in ``transcript_full.jsonl``
+(untruncated) and ``transcript.jsonl`` (compact). Tool invocations and results
+map to ``ToolUseContent`` / ``ToolResultContent`` (visible at the CLI default
+``--depth tool``), while harness notices (``SYSTEM_MESSAGE``), compaction
+summaries (``CHECKPOINT``), and transport/API retry errors (``ERROR_MESSAGE``)
+map to ``SystemTranscriptEntry`` (visible at ``--depth hook``, matching Claude's
+``SystemMessage`` visibility rules).
+"""
 
 from collections import deque
 import json
@@ -13,6 +22,7 @@ from claude_code_log.models import (
     ToolResultContent,
     TranscriptEntry,
     UsageInfo,
+    UserTranscriptEntry,
 )
 
 from .base import (
@@ -31,6 +41,12 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL = "antigravity"
 _TOOL_ERROR_STATUSES = frozenset({"ERROR", "CANCELED", "INVALID"})
+_LEGACY_TOOL_MATCHES: dict[str, frozenset[str]] = {
+    "RUN_COMMAND": frozenset({"run_command"}),
+    "VIEW_FILE": frozenset({"view_file", "read_file"}),
+    "CODE_ACTION": frozenset({"code_action", "edit_file", "write_file"}),
+    "LIST_DIRECTORY": frozenset({"list_dir", "list_directory"}),
+}
 
 
 def _as_optional_int(value: Any) -> Optional[int]:
@@ -69,6 +85,36 @@ def _decode_tool_args(args_raw: Any) -> dict[str, Any]:
         return {}
     raw_dict = cast(dict[str, Any], args_raw)
     return {str(k): _decode_arg_value(v) for k, v in raw_dict.items()}
+
+
+def _format_text_or_json(value: Any, *, strip: bool = True) -> str:
+    """Format strings, content-block lists, or structured dicts cleanly.
+
+    Avoids ``extract_text``'s ``str()`` fallback on dicts and arbitrary JSON
+    lists so structured API error payloads render as valid JSON rather than
+    Python's single-quoted ``repr``.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip() if strip else value
+    if isinstance(value, list):
+        items = cast(list[Any], value)
+        if not items:
+            return ""
+        if all(
+            isinstance(item, str) or (isinstance(item, dict) and "text" in item)
+            for item in items
+        ):
+            text = extract_text(items)
+            return text.strip() if strip else text
+        return json.dumps(items, ensure_ascii=False)
+    if isinstance(value, dict):
+        if not value:
+            return ""
+        return json.dumps(value, ensure_ascii=False)
+    text = str(value)
+    return text.strip() if strip else text
 
 
 def _make_system_entry(
@@ -140,9 +186,10 @@ class AgyProvider(BaseProvider):
         session_dir = data_dir / "brain" / session_id
         transcript_file = self._resolve_transcript_file(session_dir)
         if transcript_file is None:
-            expected = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            logs_dir = session_dir / ".system_generated" / "logs"
             raise FileNotFoundError(
-                f"Transcript for session {session_id} not found at {expected}"
+                f"Transcript for session {session_id} not found in {logs_dir} "
+                "(tried transcript_full.jsonl and transcript.jsonl)"
             )
 
         prev_uuid: Optional[str] = None
@@ -226,8 +273,17 @@ class AgyProvider(BaseProvider):
             )
 
         elif entry_type == "LIST_DIRECTORY":
-            yield from self._make_legacy_tool_pair(
-                "list_dir", {}, content, session_id, index, timestamp, parent_uuid
+            yield from self._parse_legacy_tool_record(
+                entry,
+                "LIST_DIRECTORY",
+                "list_dir",
+                {},
+                content,
+                session_id,
+                index,
+                timestamp,
+                parent_uuid,
+                pending_tool_calls,
             )
 
         elif entry_type == "GENERIC":
@@ -243,17 +299,35 @@ class AgyProvider(BaseProvider):
 
         elif entry_type == "RUN_COMMAND":
             yield from self._parse_run_command(
-                entry, content, session_id, index, timestamp, parent_uuid
+                entry,
+                content,
+                session_id,
+                index,
+                timestamp,
+                parent_uuid,
+                pending_tool_calls,
             )
 
         elif entry_type == "VIEW_FILE":
             yield from self._parse_view_file(
-                entry, content, session_id, index, timestamp, parent_uuid
+                entry,
+                content,
+                session_id,
+                index,
+                timestamp,
+                parent_uuid,
+                pending_tool_calls,
             )
 
         elif entry_type == "CODE_ACTION":
             yield from self._parse_code_action(
-                entry, content, session_id, index, timestamp, parent_uuid
+                entry,
+                content,
+                session_id,
+                index,
+                timestamp,
+                parent_uuid,
+                pending_tool_calls,
             )
 
         # CONVERSATION_HISTORY entries are internal bookkeeping, skip them
@@ -291,6 +365,7 @@ class AgyProvider(BaseProvider):
         thinking_raw = raw_entry.get("thinking")
         thinking = thinking_raw.strip() if isinstance(thinking_raw, str) else ""
         text = content if isinstance(content, str) else json.dumps(content)
+        has_text = bool(text.strip())
         tool_calls = self._coerce_tool_calls(raw_entry.get("tool_calls", []))
 
         emitted: list[AssistantTranscriptEntry] = []
@@ -327,7 +402,7 @@ class AgyProvider(BaseProvider):
                 pending_tool_calls.append((tool_id, name))
                 emitted.append(tool_entry)
 
-            if text and not text.startswith("[tool:"):
+            if has_text and not text.lstrip().startswith("[tool:"):
                 uid = f"agy-{session_id}-{index}-response"
                 text_entry = make_assistant_entry(
                     session_id, uid, timestamp, model, text
@@ -335,18 +410,28 @@ class AgyProvider(BaseProvider):
                 text_entry.parentUuid = last_uuid
                 last_uuid = uid
                 emitted.append(text_entry)
-        elif text:
+        elif has_text:
             uid = f"agy-{session_id}-{index}"
             text_entry = make_assistant_entry(session_id, uid, timestamp, model, text)
             text_entry.parentUuid = last_uuid
             last_uuid = uid
             emitted.append(text_entry)
 
-        # Attach token usage to exactly one entry per PLANNER_RESPONSE so
-        # session totals are accurate without double counting. Choosing the
-        # final entry puts usage on the visible assistant text when present.
+        # Preserve token accounting when a PLANNER_RESPONSE carries usage but
+        # has no visible text, thinking, or tool calls.
+        if not emitted and usage is not None:
+            uid = f"agy-{session_id}-{index}"
+            usage_entry = make_assistant_entry(session_id, uid, timestamp, model, [])
+            usage_entry.parentUuid = last_uuid
+            last_uuid = uid
+            emitted.append(usage_entry)
+
+        # Attach token usage and a deterministic requestId to exactly one entry
+        # per PLANNER_RESPONSE so renderer.py and converter.py include the turn
+        # in per-message and session totals without double counting.
         if usage is not None and emitted:
             emitted[-1].message.usage = usage
+            emitted[-1].requestId = f"agy-{session_id}-{index}"
 
         yield from emitted
 
@@ -358,7 +443,7 @@ class AgyProvider(BaseProvider):
         timestamp: str,
         parent_uuid: Optional[str],
     ) -> Iterator[TranscriptEntry]:
-        """CHECKPOINT entries are compaction summaries — render as system info."""
+        """CHECKPOINT entries are compaction summaries — render at HOOK depth."""
         text = content if isinstance(content, str) else json.dumps(content)
         if text:
             uid = f"agy-{session_id}-{index}"
@@ -380,7 +465,7 @@ class AgyProvider(BaseProvider):
         parent_uuid: Optional[str],
     ) -> Iterator[TranscriptEntry]:
         """SYSTEM_MESSAGE entries are harness notices injected into the loop."""
-        text = extract_text(content).strip()
+        text = _format_text_or_json(content)
         if text:
             uid = f"agy-{session_id}-{index}"
             yield _make_system_entry(
@@ -401,13 +486,10 @@ class AgyProvider(BaseProvider):
         timestamp: str,
         parent_uuid: Optional[str],
     ) -> Iterator[TranscriptEntry]:
-        """ERROR_MESSAGE entries record API/transport errors in the `error` field."""
-        error_raw = raw_entry.get("error")
-        text = (
-            extract_text(error_raw).strip()
-            if error_raw is not None
-            else extract_text(content).strip()
-        )
+        """ERROR_MESSAGE entries record API/transport errors at HOOK depth."""
+        text = _format_text_or_json(raw_entry.get("error"))
+        if not text:
+            text = _format_text_or_json(content)
         if text:
             uid = f"agy-{session_id}-{index}"
             yield _make_system_entry(
@@ -436,20 +518,18 @@ class AgyProvider(BaseProvider):
         so depth filtering (`--depth assistant`) and tool pairing work properly.
         Fall back to plain assistant text only for orphaned GENERIC records.
         """
-        text = extract_text(content)
+        text = _format_text_or_json(content, strip=False)
         if pending_tool_calls:
             tool_use_id, _tool_name = pending_tool_calls.popleft()
-            uid = f"agy-{session_id}-{index}"
-            result_entry = make_tool_result_entry(
-                session_id, uid, timestamp, tool_use_id, text
+            yield self._make_paired_tool_result(
+                raw_entry,
+                text,
+                tool_use_id,
+                session_id,
+                index,
+                timestamp,
+                parent_uuid,
             )
-            result_entry.parentUuid = parent_uuid
-            status = str(raw_entry.get("status", "")).upper()
-            if status in _TOOL_ERROR_STATUSES:
-                first_item = result_entry.message.content[0]
-                if isinstance(first_item, ToolResultContent):
-                    first_item.is_error = True
-            yield result_entry
             return
 
         if text:
@@ -468,11 +548,14 @@ class AgyProvider(BaseProvider):
         index: int,
         timestamp: str,
         parent_uuid: Optional[str],
+        pending_tool_calls: deque[tuple[str, str]],
     ) -> Iterator[TranscriptEntry]:
         """RUN_COMMAND entries are legacy shell command executions."""
         command = str(raw_entry.get("command") or "")
         tool_input: dict[str, Any] = {"command": command} if command else {}
-        yield from self._make_legacy_tool_pair(
+        yield from self._parse_legacy_tool_record(
+            raw_entry,
+            "RUN_COMMAND",
             "run_command",
             tool_input,
             content,
@@ -480,6 +563,7 @@ class AgyProvider(BaseProvider):
             index,
             timestamp,
             parent_uuid,
+            pending_tool_calls,
         )
 
     def _parse_view_file(
@@ -490,12 +574,22 @@ class AgyProvider(BaseProvider):
         index: int,
         timestamp: str,
         parent_uuid: Optional[str],
+        pending_tool_calls: deque[tuple[str, str]],
     ) -> Iterator[TranscriptEntry]:
         """VIEW_FILE entries are legacy file reads."""
         file_path = str(raw_entry.get("file_path") or raw_entry.get("path") or "")
         tool_input: dict[str, Any] = {"file_path": file_path} if file_path else {}
-        yield from self._make_legacy_tool_pair(
-            "view_file", tool_input, content, session_id, index, timestamp, parent_uuid
+        yield from self._parse_legacy_tool_record(
+            raw_entry,
+            "VIEW_FILE",
+            "view_file",
+            tool_input,
+            content,
+            session_id,
+            index,
+            timestamp,
+            parent_uuid,
+            pending_tool_calls,
         )
 
     def _parse_code_action(
@@ -506,6 +600,7 @@ class AgyProvider(BaseProvider):
         index: int,
         timestamp: str,
         parent_uuid: Optional[str],
+        pending_tool_calls: deque[tuple[str, str]],
     ) -> Iterator[TranscriptEntry]:
         """CODE_ACTION entries are legacy code modifications (edits, writes)."""
         action = str(raw_entry.get("action") or "")
@@ -515,8 +610,96 @@ class AgyProvider(BaseProvider):
             tool_input["action"] = action
         if file_path:
             tool_input["file_path"] = file_path
-        yield from self._make_legacy_tool_pair(
+        yield from self._parse_legacy_tool_record(
+            raw_entry,
+            "CODE_ACTION",
             "code_action",
+            tool_input,
+            content,
+            session_id,
+            index,
+            timestamp,
+            parent_uuid,
+            pending_tool_calls,
+        )
+
+    # -- Helpers --
+
+    def _consume_matching_pending_tool(
+        self,
+        pending_tool_calls: deque[tuple[str, str]],
+        matching_names: frozenset[str],
+    ) -> Optional[str]:
+        """Consume the earliest pending planner tool call matching a legacy record.
+
+        If a planner ``tool_calls`` entry is answered by a typed legacy record
+        (e.g. ``RUN_COMMAND`` answering ``run_command``) rather than ``GENERIC``,
+        consuming it here pairs the result with the already-emitted ``tool_use``
+        and keeps subsequent ``GENERIC`` records aligned with later calls.
+        """
+        for idx, (_tool_id, tool_name) in enumerate(pending_tool_calls):
+            if tool_name.lower() in matching_names:
+                for _ in range(idx):
+                    pending_tool_calls.popleft()
+                matched_id, _ = pending_tool_calls.popleft()
+                return matched_id
+        return None
+
+    def _make_paired_tool_result(
+        self,
+        raw_entry: dict[str, Any],
+        text: str,
+        tool_use_id: str,
+        session_id: str,
+        index: int,
+        timestamp: str,
+        parent_uuid: Optional[str],
+    ) -> UserTranscriptEntry:
+        uid = f"agy-{session_id}-{index}"
+        result_entry = make_tool_result_entry(
+            session_id, uid, timestamp, tool_use_id, text
+        )
+        result_entry.parentUuid = parent_uuid
+        status = str(raw_entry.get("status", "")).upper()
+        if status in _TOOL_ERROR_STATUSES:
+            first_item = result_entry.message.content[0]
+            if isinstance(first_item, ToolResultContent):
+                first_item.is_error = True
+        return result_entry
+
+    def _parse_legacy_tool_record(
+        self,
+        raw_entry: dict[str, Any],
+        entry_type: str,
+        fallback_tool_name: str,
+        tool_input: dict[str, Any],
+        content: Any,
+        session_id: str,
+        index: int,
+        timestamp: str,
+        parent_uuid: Optional[str],
+        pending_tool_calls: deque[tuple[str, str]],
+    ) -> Iterator[TranscriptEntry]:
+        matching_names = _LEGACY_TOOL_MATCHES.get(entry_type, frozenset())
+        matched_tool_id = self._consume_matching_pending_tool(
+            pending_tool_calls, matching_names
+        )
+        if matched_tool_id is not None:
+            text = _format_text_or_json(content, strip=False)
+            yield self._make_paired_tool_result(
+                raw_entry,
+                text,
+                matched_tool_id,
+                session_id,
+                index,
+                timestamp,
+                parent_uuid,
+            )
+            return
+
+        yield from self._make_legacy_tool_pair(
+            raw_entry,
+            fallback_tool_name,
             tool_input,
             content,
             session_id,
@@ -525,10 +708,9 @@ class AgyProvider(BaseProvider):
             parent_uuid,
         )
 
-    # -- Helpers --
-
     def _make_legacy_tool_pair(
         self,
+        raw_entry: dict[str, Any],
         tool_name: str,
         tool_input: dict[str, Any],
         content: Any,
@@ -559,6 +741,11 @@ class AgyProvider(BaseProvider):
                 session_id, res_uid, timestamp, tool_id, text
             )
             res_entry.parentUuid = tool_id
+            status = str(raw_entry.get("status", "")).upper()
+            if status in _TOOL_ERROR_STATUSES:
+                first_item = res_entry.message.content[0]
+                if isinstance(first_item, ToolResultContent):
+                    first_item.is_error = True
             yield res_entry
 
     def _extract_model(self, raw_entry: dict[str, Any]) -> str:
@@ -568,14 +755,28 @@ class AgyProvider(BaseProvider):
         return _DEFAULT_MODEL
 
     def _extract_usage(self, raw_entry: dict[str, Any]) -> Optional[UsageInfo]:
+        """Extract normalized per-turn token usage from a PLANNER_RESPONSE.
+
+        Antigravity transcripts record ``input_tokens`` as the uncached (new)
+        prompt token count, disjoint from ``cache_read_tokens``: across
+        consecutive turns in real ``agy`` transcripts ``total_prompt ==
+        input_tokens + cache_read_tokens`` (cached turns routinely have
+        ``input_tokens < cache_read_tokens``, e.g. ``input_tokens=5034`` alongside
+        ``cache_read_tokens=22024``). This matches Claude's ``UsageInfo``
+        convention directly and must not subtract ``cache_read_tokens``.
+
+        Absent ``input_tokens`` / ``output_tokens`` on partial or cache-only
+        usage records are normalized to ``0`` so ``renderer.py`` can accumulate
+        session totals via ``+=`` without raising ``TypeError``.
+        """
         input_tokens = _as_optional_int(raw_entry.get("input_tokens"))
         output_tokens = _as_optional_int(raw_entry.get("output_tokens"))
         cache_read_tokens = _as_optional_int(raw_entry.get("cache_read_tokens"))
         if input_tokens is None and output_tokens is None and cache_read_tokens is None:
             return None
         return UsageInfo(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=0 if input_tokens is None else input_tokens,
+            output_tokens=0 if output_tokens is None else output_tokens,
             cache_read_input_tokens=cache_read_tokens,
         )
 
