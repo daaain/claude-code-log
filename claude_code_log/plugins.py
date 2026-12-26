@@ -246,9 +246,15 @@ def load_transformers(*, force_reload: bool = False) -> list[MessageTransformer]
     # Built-ins use the same public transformer contract as installed plugins,
     # but are registered explicitly so provider adapters can expose narrowly
     # scoped internal message types without packaging a second distribution.
+    from .builtin_plugins.claude_mem import (
+        builtin_transformers as claude_mem_builtin_transformers,
+    )
     from .builtin_plugins.codex_docs import builtin_transformers
 
-    discovered: list[MessageTransformer] = list(builtin_transformers())
+    discovered: list[MessageTransformer] = [
+        *builtin_transformers(),
+        *claude_mem_builtin_transformers(),
+    ]
     for ep in entry_points(group=ENTRY_POINT_GROUP):
         if transformer := _load_single(ep):
             discovered.append(transformer)
