@@ -6,6 +6,7 @@ there is hard to see on GitHub: the job log is public, so the steps say little o
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -259,16 +260,20 @@ class TestPostTheReview:
     STEP = "Post the review"
 
     def _post(
-        self, runner: _Runner, tmp_path: Path
+        self, runner: _Runner, tmp_path: Path, filing: str = "success"
     ) -> subprocess.CompletedProcess[str]:
-        return runner.step(self.STEP, tmp_path, NUMBER="1", HEAD_SHA="a" * 40)
+        return runner.step(
+            self.STEP, tmp_path, NUMBER="1", HEAD_SHA="a" * 40, FILING=filing
+        )
 
     def test_posts_the_review_with_a_footer_the_next_run_can_read(
         self, runner: _Runner, tmp_path: Path, pull_request: _PullRequest
     ) -> None:
         runner.claude_returned({"review": "## Fine\n\n`a` $b", "private_findings": []})
         head = pull_request.head
-        result = runner.step(self.STEP, tmp_path, NUMBER="1", HEAD_SHA=head)
+        result = runner.step(
+            self.STEP, tmp_path, NUMBER="1", HEAD_SHA=head, FILING="success"
+        )
         assert result.returncode == 0, result.stderr
         assert runner.sent.startswith("## Fine\n\n`a` $b\n")
 
@@ -280,6 +285,42 @@ class TestPostTheReview:
         )
         since = (checkout / ".pr-review-since.md").read_text(encoding="utf-8")
         assert "Nothing is new" in since
+
+    # "skipped" is what a failed token mint leaves behind.
+    @pytest.mark.parametrize("filing", ["failure", "skipped", "cancelled", ""])
+    def test_leaves_the_push_to_the_next_run_when_filing_did_not_finish(
+        self,
+        runner: _Runner,
+        tmp_path: Path,
+        pull_request: _PullRequest,
+        filing: str,
+    ) -> None:
+        runner.claude_returned({"review": "Fine.", "private_findings": [_FINDING]})
+        result = self._post(runner, tmp_path, filing)
+        assert result.returncode == 0, result.stderr
+        assert runner.sent.startswith("Fine.")
+
+        posted = _comment("github-actions[bot]", "NONE", runner.sent)
+        (runner.dir / "comments.json").write_text(json.dumps([posted]), "utf-8")
+        checkout = pull_request.check_out()
+        runner.step(
+            TestChangesSinceLastReview.STEP, checkout, NUMBER="1", HEAD_SHA="a" * 40
+        )
+        since = (checkout / ".pr-review-since.md").read_text(encoding="utf-8")
+        assert "a first pass" in since
+
+    def test_runs_after_private_findings_are_filed(self) -> None:
+        # The footer tells the next run this push is done. Posted first, it would lose a finding
+        # whose filing then failed, or was cancelled by a new push.
+        steps = _steps()
+        names = list(steps)
+        filing = steps["File private findings"]
+        assert names.index("File private findings") < names.index(self.STEP)
+        assert (
+            steps[self.STEP]["env"]["FILING"]
+            == f"${{{{ steps.{filing['id']}.outcome }}}}"
+        )
+        assert "!cancelled()" in steps[self.STEP]["if"]  # not skipped by a failure
 
     def test_posts_nothing_for_an_empty_review(
         self, runner: _Runner, tmp_path: Path
@@ -370,6 +411,131 @@ class TestReportPrivateFindings:
         assert self._report(runner, tmp_path).returncode != 0
 
 
+class TestUnpackTheLibraries:
+    STEP = "Unpack the libraries' source"
+
+    def _unpack(
+        self, runner: _Runner, tmp_path: Path, uv: str
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        fake = runner.dir / "uv"
+        fake.write_text(f"#!/usr/bin/env bash\n{uv}\n", encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        for name in ("pyproject.toml", "uv.lock"):
+            (checkout / name).write_text("", encoding="utf-8")
+        temp = tmp_path / "temp"
+        temp.mkdir()
+        result = runner.step(
+            self.STEP, checkout, RUNNER_TEMP=str(temp), GITHUB_WORKSPACE=str(checkout)
+        )
+        return result, checkout
+
+    def test_runs_none_of_the_prs_code(self, runner: _Runner, tmp_path: Path) -> None:
+        # Building a package runs its code, a `.venv` in the checkout names a Python for uv to
+        # run, and uv's settings can name one to download. This job holds secrets.
+        result, checkout = self._unpack(
+            runner, tmp_path, 'echo "$PWD $*" >>"$FAKE_GH/uv-calls"'
+        )
+        assert result.returncode == 0, result.stderr
+        export, install = (runner.dir / "uv-calls").read_text("utf-8").splitlines()
+        for call in (export, install):
+            assert not Path(call.split()[0]).is_relative_to(checkout.resolve())
+            assert "--no-config" in call
+            assert "--no-python-downloads" in call
+        assert "--frozen" in export and "--no-emit-project" in export
+        assert "--no-build" in install and "--require-hashes" in install
+
+    @pytest.mark.parametrize(
+        "uv", ["exit 1", 'mkdir -p "$GITHUB_WORKSPACE/.pr-review-libs/half"; exit 1']
+    )
+    def test_the_review_goes_ahead_without_them(
+        self, runner: _Runner, tmp_path: Path, uv: str
+    ) -> None:
+        result, checkout = self._unpack(runner, tmp_path, uv)
+        assert result.returncode == 0, result.stderr
+        assert "::warning::" in result.stdout
+        assert not (checkout / ".pr-review-libs").exists()
+
+
+class TestGuardGh:
+    """`gh` contacts any host an argument names, and its --jq can print the job's token."""
+
+    @pytest.fixture
+    def guarded(self, runner: _Runner, tmp_path: Path) -> _Runner:
+        sudo = runner.dir / "sudo"
+        sudo.write_text('#!/usr/bin/env bash\nexec "$@"\n', encoding="utf-8")
+        sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
+        result = runner.step(
+            "Limit gh to this repository", tmp_path, RUNNER_TEMP=str(tmp_path)
+        )
+        assert result.returncode == 0, result.stderr
+        return runner
+
+    def _calls(self, runner: _Runner) -> str:
+        path = runner.dir / "calls"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr view https://evil.example/o/r/pull/1",
+            "gh pr diff https://evil.example/o/r/pull/1",
+            "gh issue view 1 https://evil.example/o/r/issues/1",
+            "gh pr view 1 -R evil.example/o/r",
+            "gh pr view 1 -Revil.example/o/r",
+            "gh pr view 1 -cR evil.example/o/r",
+            "gh pr list --repo evil.example/o/r",
+            "gh issue list --repo=evil.example/o/r",
+            "gh pr view 1 --json=number --repo evil.example/o/r",
+            "gh pr view 1 --json number --jq env.GH_TOKEN",
+            "gh pr view 1 --json number --jq '$ENV | .GH_TOKEN'",
+            "gh pr view 1 --json number '--jq=env'",
+            "gh pr view 1 --json number -q 'env\n.GH_TOKEN'",
+            "gh pr view 1 --json number '-qenv.GH_TOKEN'",
+            "gh pr view 1 --template x",
+        ],
+    )
+    def test_refuses(self, guarded: _Runner, tmp_path: Path, command: str) -> None:
+        result = guarded.run(command, tmp_path)
+        assert result.returncode == 2
+        assert "refused" in result.stderr
+        assert self._calls(guarded) == ""
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            "pr view 1 --json title,body --jq '.title, .environment'",
+            "pr view 1 --comments",
+            "pr diff 1 --name-only",
+            "pr list --search 'in:title https://example.com' --state=all -L 5",
+            "issue view 12",
+            "issue list --label bug --json number --jq '.[].number'",
+            # The workflow's own later steps
+            "pr comment 1 --body-file - </dev/null",
+            "api --paginate 'repos/o/r/x' --jq .",
+        ],
+    )
+    def test_passes_the_rest_through(
+        self, guarded: _Runner, tmp_path: Path, args: str
+    ) -> None:
+        result = guarded.run(f"gh {args}", tmp_path)
+        assert "refused" not in result.stderr
+        assert self._calls(guarded).startswith(args.split(" ")[0])
+
+    def test_is_in_place_before_claude_starts(self) -> None:
+        names = list(_steps())
+        guard = names.index("Limit gh to this repository")
+        assert guard < names.index("Run Claude PR review")
+
+    def test_covers_every_gh_command_claude_may_run(self) -> None:
+        args = _steps()["Run Claude PR review"]["with"]["claude_args"]
+        guard = _steps()["Limit gh to this repository"]["run"]
+        commands = re.findall(r"Bash\(gh ([a-z]+ [a-z]+):\*\)", args)
+        assert commands
+        assert all(f'"{command}"' in guard for command in commands)
+
+
 class TestWhatClaudeMayDo:
     """The review reads text anyone on GitHub can write, in a job that holds secrets."""
 
@@ -380,8 +546,9 @@ class TestWhatClaudeMayDo:
     def test_no_tool_can_send_a_file_or_url_out(self) -> None:
         allowed = self._tools("allowed-tools")
         assert not [t for t in allowed if "comment:" in t or "gh api" in t]
-        assert "WebFetch" not in allowed
-        assert "WebFetch" in self._tools("disallowed-tools")
+        for tool in ("WebFetch", "WebSearch"):  # a search query leaves the runner too
+            assert tool not in allowed
+            assert tool in self._tools("disallowed-tools")
 
     def test_reads_stay_in_the_checkout(self) -> None:
         # Under dontAsk a file tool that isn't listed still reads the working directory, and only
@@ -407,6 +574,7 @@ class TestWhatClaudeMayDo:
             ".pr-review-since.md",
             ".pr-review-since.diff",
             ".pr-review-published-advisories.md",
+            ".pr-review-libs",
         ):
             assert name in prompt
             assert name in _WORKFLOW.read_text(encoding="utf-8")

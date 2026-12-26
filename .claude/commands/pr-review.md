@@ -1,7 +1,7 @@
 ---
 description: Run a Claude code review on the current branch/PR (also run by CI on every ready PR)
 argument-hint: "[PR number|URL] [--base <ref>] [--focus \"<areas>\"] [--post|--no-post]"
-allowed-tools: WebSearch, Bash(command -v gh), Bash(gh auth status:*), Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr list:*), Bash(gh issue view:*), Bash(gh issue list:*), Bash(git merge-tree:*)
+allowed-tools: Bash(command -v gh), Bash(gh auth status:*), Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr list:*), Bash(gh issue view:*), Bash(gh issue list:*), Bash(git merge-tree:*)
 model: opus
 ---
 
@@ -29,11 +29,14 @@ When `GITHUB_ACTIONS=true`:
   reach the checkout only.
 - The other shell commands allowed are `gh pr view`, `gh pr diff`, `gh pr list`, `gh issue view` and
   `gh issue list`. `gh` is ready, so skip Step 1's detection line. Run each command bare: no `cd`
-  first, no chaining, no redirecting. There is no `git`, `gh api` or `WebFetch`.
+  first, no chaining, no redirecting. `gh` takes a plain number there, never a URL or `--repo`, and
+  only the common flags (it names them when it refuses one). There is no `git`, `gh api`, `WebFetch` or `WebSearch`.
 - The workflow has already fetched what you'd need those for, into untracked files in the checkout:
   the inline threads (`.pr-review-threads.md`, Step 1b.3), what changed since the last review
   (`.pr-review-since.md`, Step 1b.4) and the published advisories
-  (`.pr-review-published-advisories.md`, Step 3).
+  (`.pr-review-published-advisories.md`, Step 3). The libraries' source is there too
+  (`.pr-review-libs/`, Step 2's **Verify before you report**). Search the repo's own directories by
+  name (`grep -rn <pattern> claude_code_log test`), so its matches don't drown yours.
 - It doesn't wait for CodeRabbit, so that review of this push may be missing or partial. Build on
   whatever is there.
 - **Don't post the summary yourself.** Post inline comments (Step 3) as you go, then return the
@@ -50,7 +53,7 @@ Parse these optional arguments:
 - **A bare PR number or URL** (e.g. `1234` or a `github.com/.../pull/1234` link): review that PR
   instead of the current branch.
 - **`--base <ref>`**: the base to diff against. Default: the PR's base branch when reviewing a PR,
-  otherwise `origin/main`.
+  otherwise `origin/main`. With a PR, see Step 1's "Another base".
 - **`--focus "<areas>"`**: extra emphasis for this review, e.g. `--focus "the cache migration"`.
 - **`--post`**: post the review as a PR comment (say why if there's no PR or no working `gh`).
 - **`--no-post`**: never post; print the review in this session. Default when neither flag is given:
@@ -76,6 +79,13 @@ command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 && echo "gh: rea
     reading it, read `headRefOid` again. If that's no longer the pinned SHA, a push landed in
     between. In CI, post nothing (that push started a run of its own); locally, pin the new head and
     read the diff again.
+  - **Another base.** `gh pr diff` always compares with the PR's own base branch, so when `--base`
+    names something else, don't use it. Bring the PR's commit in (below), refresh the base if it is
+    a branch on `origin` (`git fetch --no-tags origin +<ref>:refs/remotes/origin/<ref>`, then use
+    `origin/<ref>`), and review the whole of `git diff <base>...<pinned-sha>`. Skip Step 1b.4: the
+    earlier reviews compared with the PR's own base. If you post, leave out the footer and name the
+    base in the summary instead, since a footer would tell the next run that the PR's own diff has
+    been reviewed.
   - **Read existing comments before reviewing** — see Step 1b.
 - If `gh` is **unavailable**, or there's no PR: review `git diff <base>...HEAD`, and print the
   review in this session.
@@ -136,8 +146,9 @@ enough to never truncate, so a `claude` or human entry is visible at a glance.
 *and* the bots' actionable comments) with just the HTML-comment boilerplate removed — stripping
 `<!-- … -->` alone deletes the base64 internal-state blob and the walkthrough/release-notes markers,
 which is most of the bulk, while keeping the prose. A prior Claude review is a PR **comment** with
-the footer from Step 3, by `github-actions` (from CI) or a maintainer (run locally). This reads
-comments and reviews:
+the footer from Step 3, by `github-actions` (from CI) or a maintainer (run locally). One from
+`github-actions` without a footer is a review whose run didn't finish: its findings count as raised,
+but its commits are still to review. This reads comments and reviews:
 
 ```bash
 gh pr view <number> --json comments,reviews --jq '
@@ -314,6 +325,14 @@ long list. A security finding names who the attacker is (a transcript's author, 
 archive, a web page) and what they gain. A weakening you can't fully confirm still goes in, as a
 question with the path you traced.
 
+**Check a claim about a library in its source**, not from memory: what a function escapes, returns or
+raises depends on the version. In CI, `.pr-review-libs/` holds the runtime dependencies at the
+versions the PR locks (`grep -rn "def escape" .pr-review-libs/markupsafe`). Locally, read
+`.venv/lib/python*/site-packages/`, after checking that its version is the one in the PR's `uv.lock`.
+Cite the library's file and line in the finding. If the source isn't there, or the claim is about
+something else you can't look up (a browser, a GitHub feature), say that you haven't checked it. The
+libraries are there to read, not to review.
+
 Keep the review skimmable: group findings by severity or theme, reference `file:line`, and call out
 what's good as well as what needs work. Put nits in one short list at the end, or leave them out. If
 there's nothing material to flag, say so plainly rather than inventing nits. Write in British
@@ -328,8 +347,8 @@ English, and put any `@name` in backticks, so the comment doesn't notify anyone.
   Locally, with a PR and a ready `gh` (auto mode or `--post`), post it with
   `gh pr comment <number> --body-file -`, passing the body on stdin, and share the comment's URL.
   End it with this footer line, using the full head SHA you pinned in Step 1 (never the live head:
-  the PR may have moved on while you reviewed). The next run, here or in CI, reads it to find where
-  to continue:
+  the PR may have moved on while you reviewed), unless Step 1's "Another base" applies. The next
+  run, here or in CI, reads it to find where to continue:
 
   ```markdown
   <sub>Claude PR review · reviewed up to `<40-char head sha>`</sub>

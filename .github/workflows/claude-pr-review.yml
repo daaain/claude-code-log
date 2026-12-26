@@ -15,7 +15,8 @@ name: Claude PR review
 #
 # Claude reads text that anyone with a GitHub account can write (comments on the PR), so the job
 # assumes it can be talked into misbehaving, and gives it nothing to do harm with:
-# - File reads stay in the checkout, and no tool can fetch a URL or send a file anywhere.
+# - File reads stay in the checkout, and no tool can fetch a URL, search the web or send a
+#   file anywhere. The `gh` commands it may run reach this repository only.
 # - Claude doesn't post the summary: it returns it, and a step with no Claude in it posts it.
 # - GitHub access is the job's own token, limited to the permissions below. The Claude GitHub
 #   App isn't used, because its token can also push code.
@@ -181,6 +182,82 @@ jobs:
           fi
           echo "last review: ${last:-none}; $(grep -c '^- `' "$out" || true) commits since"
 
+      # For the next step. A review without the libraries is better than none, so neither step can
+      # fail the job. No cache: another workflow's run could have filled it.
+      - name: Install uv
+        continue-on-error: true
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: latest
+          enable-cache: false
+
+      # So the reviewer can check a claim about a library against the version the PR locks: it
+      # has no web search, and reads only the checkout. Nothing here may run the PR's code, as
+      # this job holds secrets, so not `uv sync`: wheels only (building a package runs its code),
+      # matching the lock's hashes, unpacked and never imported. uv runs outside the checkout and
+      # reads no settings, since a `.venv` or `[tool.uv]` there could name a Python for it to run.
+      - name: Unpack the libraries' source
+        run: |
+          out="$GITHUB_WORKSPACE/.pr-review-libs"
+          rm -rf "$out"
+          project="$RUNNER_TEMP/locked-project"
+          mkdir -p "$project"
+          if cp pyproject.toml uv.lock "$project/" && cd "$project" \
+             && uv export -q --no-config --no-python-downloads --frozen --no-dev --no-emit-project \
+                 -o requirements.txt \
+             && uv pip install -q --no-config --no-python-downloads --no-build --no-deps \
+                  --require-hashes --target "$out" -r requirements.txt; then
+            echo "unpacked $(find "$out" -maxdepth 1 -name '*.dist-info' | wc -l) libraries"
+          else
+            rm -rf "$out"
+            echo "::warning::the libraries' source couldn't be unpacked, so the review goes without"
+          fi
+
+      # The review may run a few read-only `gh` commands, but `gh` contacts whatever host an
+      # argument names (a URL, or -R host/owner/repo), and a --jq filter can read the environment,
+      # where the job's token is. So a guard takes the place of the real `gh`: for those commands it
+      # lets through only a number and the flags below, and runs anything else untouched, for this
+      # workflow's own steps. In place of the binary, not ahead of it on PATH, so nothing about the
+      # shell Claude starts can miss it.
+      - name: Limit gh to this repository
+        run: |
+          cat > "$RUNNER_TEMP/gh-guard" <<'SH'
+          #!/usr/bin/env bash
+          refuse() {
+            echo "gh: refused: $1. Give a plain PR or issue number, and only the flags" \
+              "--json, --jq, --comments, --name-only, --patch, --search, --state, --limit," \
+              "--label, --author, --base and --head. A --jq filter can't read the environment." >&2
+            exit 2
+          }
+          check() { # a value flag's name and value
+            [[ $1 != --jq && $1 != -q ]] \
+              || [[ ! $2 =~ (^|[^A-Za-z0-9_])(env|ENV)($|[^A-Za-z0-9_]) ]] \
+              || refuse "a filter that reads the environment"
+          }
+          guard() {
+            while [ $# -gt 0 ]; do
+              case $1 in
+                --json=* | --jq=* | --search=* | --state=* | --limit=* | --label=* | --author=* \
+                  | --base=* | --head=*) check "${1%%=*}" "${1#*=}" ;;
+                --json | --jq | --search | --state | --limit | --label | --author | --base \
+                  | --head | -q | -S | -s | -L | -l | -A | -B | -H)
+                  check "$1" "${2-}"; [ $# -lt 2 ] || shift ;;
+                --comments | -c | --name-only | --patch) ;;
+                -*) refuse "an unlisted flag" ;;
+                *) [[ $1 =~ ^[0-9]+$ ]] || refuse "an argument that isn't a number" ;;
+              esac
+              shift
+            done
+          }
+          case "${1-} ${2-}" in
+            "pr view" | "pr diff" | "pr list" | "issue view" | "issue list") guard "${@:3}" ;;
+          esac
+          exec "$(dirname "${BASH_SOURCE[0]}")/gh-unguarded" "$@"
+          SH
+          gh=$(command -v gh)
+          sudo mv "$gh" "$(dirname "$gh")/gh-unguarded"
+          sudo install -m 755 "$RUNNER_TEMP/gh-guard" "$gh"
+
       - name: Run Claude PR review
         id: review
         env:
@@ -204,16 +281,51 @@ jobs:
           # allowed list on purpose: unlisted, they still read the checkout and nothing else,
           # while listing them opens the whole runner. The denials cover what dontAsk lets
           # through unlisted: WebFetch's preapproved sites, and .git, where the action leaves
-          # its token. Don't set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: it switches dontAsk off, and
-          # Claude Code already keeps its OAuth token from the commands it runs.
+          # its token. WebSearch is denied too: a query is a way out for a private finding, and
+          # the libraries' own source answers most of what it was for.
+          # Don't set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: it switches dontAsk off, and Claude Code
+          # already keeps its OAuth token from the commands it runs.
           claude_args: |
             --model opus --max-turns 100 --permission-mode dontAsk
-            --allowed-tools "WebSearch,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*)"
-            --disallowed-tools "WebFetch,Read(./.git/**),Bash(git:*)"
+            --allowed-tools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*)"
+            --disallowed-tools "WebFetch,WebSearch,Read(./.git/**),Bash(git:*)"
             --json-schema '{"type":"object","properties":{"review":{"type":"string"},"private_findings":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"symbol":{"type":"string"},"cwe":{"type":"string"},"severity":{"type":"string","enum":["low","medium","high","critical"]},"summary":{"type":"string"},"description":{"type":"string"}},"required":["path","symbol","cwe","severity","summary","description"]}}},"required":["review","private_findings"]}'
 
-      # The footer is added here, so the next run can rely on it. The body goes through a pipe and
-      # not an env variable, which the log would print along with the private findings.
+      # Runs on every review, finding or not: a step that ran only when there was one would say so.
+      - name: Mint the advisory token
+        id: advisory-token
+        if: ${{ !cancelled() && steps.review.outputs.execution_file != '' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.ADVISORY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ADVISORY_APP_PRIVATE_KEY }}
+
+      # The script comes from the BASE branch, like the prompt. A token can't push a change to this
+      # file without the Workflows permission, but it can change a script, so the PR's own copy
+      # would run with the advisory token, which reads unpublished advisories. No fallback to the
+      # PR's copy: a base without the script has nothing to file with.
+      - name: File private findings
+        id: filing
+        if: ${{ !cancelled() && steps.advisory-token.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.advisory-token.outputs.token }}
+          EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          script="$RUNNER_TEMP/report-private-findings.sh"
+          if ! git show HEAD^1:.github/scripts/report-private-findings.sh > "$script" 2>/dev/null; then
+            echo "::notice::the base branch has no reporting script, so there is nothing to file with"
+            exit 0
+          fi
+          bash "$script"
+
+      # The footer is added here, so the next run can rely on it, and only once the private
+      # findings are filed: it says this push is done, so with the footer already up, a finding
+      # whose filing failed or was cancelled would be lost. Without one the next run covers this
+      # push again.
+      # The body goes through a pipe and not an env variable, which the log would print along with
+      # the private findings.
       - name: Post the review
         if: ${{ !cancelled() && steps.review.outputs.execution_file != '' }}
         env:
@@ -222,6 +334,7 @@ jobs:
           EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
           NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FILING: ${{ steps.filing.outcome }}
         run: |
           if ! review=$(jq -er '[.[] | select(.type == "result")] | last
               | .structured_output.review | strings' "$EXECUTION_FILE"); then
@@ -232,9 +345,13 @@ jobs:
             echo "::notice::nothing new to review, so nothing was posted"
             exit 0
           fi
-          # shellcheck disable=SC2016 # markdown backticks, not the shell's
-          printf '%s\n\n<sub>Claude PR review · reviewed up to `%s`</sub>\n' "$review" "$HEAD_SHA" \
-            | gh pr comment "$NUMBER" --body-file -
+          footer=
+          if [ "$FILING" = success ]; then
+            footer="<sub>Claude PR review · reviewed up to \`$HEAD_SHA\`</sub>"
+          else
+            echo "::warning::posted without the footer, so the next run covers this push again"
+          fi
+          printf '%s\n\n%s\n' "$review" "$footer" | gh pr comment "$NUMBER" --body-file -
 
       # The action hides the session's output. Print only the tool calls it refused, so a denied
       # call names itself here rather than surfacing as "needed approval" in the review.
@@ -325,31 +442,3 @@ jobs:
               | sort_by(-.calls)[]
               | \"| \(.tool | gsub(\"[^A-Za-z0-9_.:-]\"; \"?\") | .[:80]) | \(.calls) | \(.failed) |\"" "$EXECUTION_FILE"
           } >> "$GITHUB_STEP_SUMMARY" || true
-
-      # Runs on every review, finding or not: a step that ran only when there was one would say so.
-      - name: Mint the advisory token
-        id: advisory-token
-        if: ${{ !cancelled() && steps.review.outputs.execution_file != '' }}
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.ADVISORY_APP_CLIENT_ID }}
-          private-key: ${{ secrets.ADVISORY_APP_PRIVATE_KEY }}
-
-      # The script comes from the BASE branch, like the prompt. A token can't push a change to this
-      # file without the Workflows permission, but it can change a script, so the PR's own copy
-      # would run with the advisory token, which reads unpublished advisories. No fallback to the
-      # PR's copy: a base without the script has nothing to file with.
-      - name: File private findings
-        if: ${{ !cancelled() && steps.advisory-token.outputs.token != '' }}
-        env:
-          GH_TOKEN: ${{ steps.advisory-token.outputs.token }}
-          EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          script="$RUNNER_TEMP/report-private-findings.sh"
-          if ! git show HEAD^1:.github/scripts/report-private-findings.sh > "$script" 2>/dev/null; then
-            echo "::notice::the base branch has no reporting script, so there is nothing to file with"
-            exit 0
-          fi
-          bash "$script"

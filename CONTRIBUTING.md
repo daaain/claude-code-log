@@ -278,6 +278,11 @@ A security flaw the review finds that is already on `main` is never posted.
 files it as a private vulnerability report instead (see
 [SECURITY.md](https://github.com/daaain/claude-code-log/blob/main/SECURITY.md)).
 
+The reviewer has no web access, so that nothing it reads can talk it into
+sending a private finding out. To check a claim about a library it reads the
+source instead: the workflow unpacks the locked runtime dependencies into the
+checkout, as wheels, without running any of the PR's code.
+
 The workflow needs, in Settings → Secrets and variables → Actions:
 
 - secret `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`
