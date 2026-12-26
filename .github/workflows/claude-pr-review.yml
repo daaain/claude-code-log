@@ -23,7 +23,7 @@ name: Claude PR review
 #
 # A security flaw already on main or released never reaches the public review. Claude returns it
 # as structured output, and a script with no Claude in it files it as a private vulnerability
-# report, skipping one whose fingerprint an advisory already carries. Only that script holds the
+# report, skipping one whose fingerprint an unpublished advisory carries. Only that script holds the
 # advisory token, which is minted after the review step ends, so Claude never sees it. The log is
 # public, so the finding travels in the execution file, never in a step's env (which the log
 # prints).

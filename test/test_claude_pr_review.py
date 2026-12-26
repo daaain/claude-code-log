@@ -28,13 +28,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Logs every call; answers GETs from $FAKE_GH/<name>.json through the caller's own --jq filter,
-# and keeps what a write sends on stdin.
+# and keeps what a write sends on stdin. Fails a call that matches $FAKE_GH_FAIL.
 _FAKE_GH = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_GH/calls"
+if [ -n "${FAKE_GH_FAIL-}" ] && [[ "$*" == *"$FAKE_GH_FAIL"* ]]; then
+  echo "gh: failed: $*" >&2; exit 1
+fi
 case "$*" in
   *"--body-file -"* | *"--input -"*) cat >>"$FAKE_GH/sent"; exit 0 ;;
   *"/comments?"*) file=comments.json ;;
-  *"state=draft"*) file=draft.json ;;
+  *"/security-advisories?state="*) args=$*; args=${args#*state=}; file=${args%%&*}.json ;;
   *) file=empty.json ;;
 esac
 while [ $# -gt 0 ]; do [ "$1" = --jq ] && filter=$2; shift; done
@@ -363,10 +366,14 @@ _FINDING = {
 
 class TestReportPrivateFindings:
     def _report(
-        self, runner: _Runner, tmp_path: Path
+        self, runner: _Runner, tmp_path: Path, failing: str = ""
     ) -> subprocess.CompletedProcess[str]:
         return runner.run(
-            f'bash "{_REPORT_SCRIPT}"', tmp_path, PR_NUMBER="7", HEAD_SHA="a" * 40
+            f'bash "{_REPORT_SCRIPT}"',
+            tmp_path,
+            PR_NUMBER="7",
+            HEAD_SHA="a" * 40,
+            FAKE_GH_FAIL=failing,
         )
 
     def test_files_a_finding_and_logs_nothing_about_it(
@@ -384,16 +391,45 @@ class TestReportPrivateFindings:
         fingerprint = "`claude_code_log/x.py::Class.method::CWE-79`"
         assert report["description"].endswith(f"Fingerprint: {fingerprint}")
 
-    def test_skips_a_finding_an_advisory_already_carries(
-        self, runner: _Runner, tmp_path: Path
+    # A published one was fixed, so finding it again means the fix is incomplete.
+    @pytest.mark.parametrize(
+        ("state", "filed"),
+        [("triage", 0), ("draft", 0), ("closed", 0), ("published", 1)],
+    )
+    def test_skips_a_finding_an_unpublished_advisory_carries(
+        self, runner: _Runner, tmp_path: Path, state: str, filed: int
     ) -> None:
         known = "Fingerprint: `claude_code_log/x.py::Class.method::CWE-79`"
-        (runner.dir / "draft.json").write_text(
+        (runner.dir / f"{state}.json").write_text(
             json.dumps([{"description": f"text\n{known}"}]), "utf-8"
         )
         runner.claude_returned({"review": "", "private_findings": [_FINDING]})
         assert self._report(runner, tmp_path).returncode == 0
-        assert runner.sent == ""
+        assert runner.sent.count("SECRET summary") == filed
+
+    def test_a_failure_does_not_say_whether_there_was_a_finding(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        # Only a finding gets as far as the submission.
+        runner.claude_returned({"review": "", "private_findings": []})
+        listing = self._report(runner, tmp_path, failing="state=triage")
+        runner.claude_returned({"review": "", "private_findings": [_FINDING]})
+        submission = self._report(runner, tmp_path, failing="--input -")
+        assert listing.returncode == submission.returncode == 1
+        assert "::error::" in listing.stdout
+        assert (listing.stdout, listing.stderr) == (
+            submission.stdout,
+            submission.stderr,
+        )
+
+    def test_a_malformed_finding_is_not_quoted_in_an_error(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        finding = {**_FINDING, "symbol": ["SECRET"]}
+        runner.claude_returned({"review": "", "private_findings": [finding]})
+        result = self._report(runner, tmp_path)
+        assert result.returncode != 0
+        assert "SECRET" not in result.stdout + result.stderr
 
     def test_files_the_same_finding_once_per_run(
         self, runner: _Runner, tmp_path: Path
