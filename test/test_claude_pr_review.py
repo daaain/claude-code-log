@@ -411,6 +411,51 @@ class TestReportPrivateFindings:
         assert self._report(runner, tmp_path).returncode != 0
 
 
+class TestShowRefusedToolCalls:
+    """The log is public, and Claude chooses every word of a refused call."""
+
+    def _shown(self, runner: _Runner, tmp_path: Path, *denials: dict[str, Any]) -> str:
+        messages = [{"type": "result", "permission_denials": list(denials)}]
+        runner.execution_file.write_text(json.dumps(messages), encoding="utf-8")
+        result = runner.step("Show refused tool calls", tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        return result.stdout.strip()
+
+    @pytest.mark.parametrize(
+        ("command", "shown"),
+        [
+            ("git diff HEAD~1 -- SECRET.py", "Bash: git diff"),
+            ("git SECRET", "Bash: git"),
+            ("gh pr comment 1 --body SECRET", "Bash: gh pr comment"),
+            ("gh pr SECRET", "Bash: gh pr"),
+            ("gh SECRET", "Bash: gh"),
+            ("gh api repos/o/r/SECRET", "Bash: gh api"),
+            ("cat claude_code_log/SECRET.py", "Bash: cat"),
+            ("cd /SECRET/x && ls", "Bash: cd (chained, piped or redirected)"),
+            ("python3 -c SECRET", "Bash: python3"),
+            ("SECRET --flag", "Bash: other command"),
+            ("./SECRET/run.sh", "Bash: other command"),
+            ("X=SECRET cat y", "Bash: other command"),
+            ("", "Bash: other command"),
+        ],
+    )
+    def test_names_only_known_commands(
+        self, runner: _Runner, tmp_path: Path, command: str, shown: str
+    ) -> None:
+        denial = {"tool_name": "Bash", "tool_input": {"command": command}}
+        assert self._shown(runner, tmp_path, denial) == f"refused: {shown}"
+
+    def test_names_only_known_tools(self, runner: _Runner, tmp_path: Path) -> None:
+        shown = self._shown(
+            runner,
+            tmp_path,
+            {"tool_name": "Read", "tool_input": {"file_path": "/SECRET"}},
+            {"tool_name": "SECRET", "tool_input": {}},
+        )
+        assert shown.splitlines() == ["refused: Read", "refused: other tool"]
+
+
 class TestUnpackTheLibraries:
     STEP = "Unpack the libraries' source"
 

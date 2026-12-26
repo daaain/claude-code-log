@@ -360,40 +360,35 @@ jobs:
         env:
           EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
         run: |
-          # The log is public, and a refused call's input can carry a finding (a body, an -f
-          # field, an echo's words). So print its SHAPE only: the tool, and for Bash the first
-          # command's name, plus whether it chained, piped or redirected. Only where the next
-          # words are structure, not prose, do they show too: a known `gh`/`git` subcommand,
-          # the path after `gh api`, and the one path a `cd`/`cat`/`ls`/`head`/`tail`/`wc`
-          # names. That's what a rule miss shows up as.
+          # The log is public, and Claude chose every word of a refused call, so any of them can
+          # carry a finding: an argument, a path, even a made-up command name. So print only names
+          # from the lists here, plus whether a command chained, piped or redirected. To see more,
+          # run `/pr-review` locally.
           prog=$(cat <<'JQ'
-          def path: test("^[A-Za-z0-9_.~{}/-]*/[A-Za-z0-9_.~{}/-]*$");
-          def one_of($xs): . as $x | $xs | index($x) != null;
+          def known($xs; $other): . as $x | if $xs | index([$x]) then $x else $other end;
+          def sub($xs): (. // "") | known($xs; "") | if . == "" then "" else " " + . end;
           def shape:
-            if .tool_name != "Bash" then .tool_name else
+            if .tool_name != "Bash" then
+              .tool_name | known(["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Agent",
+                "Task", "Skill", "WebFetch", "WebSearch", "ToolSearch", "StructuredOutput",
+                "mcp__github_inline_comment__create_inline_comment"]; "other tool")
+            else
               (.tool_input.command // "") as $c
-              | [[$c | splits("[;&|<>\n]")][0] | splits("[[:space:]]+") | select(length > 0)
-                 | .[:80]] as $w
-              | ($w[0] // "") as $cmd
-              | (if ($cmd | test("^[A-Za-z0-9_./-]+$") | not) then
-                   "(starts with a quote, assignment or expansion)"
-                 elif $cmd == "gh" then
-                   ($w[1] // "") as $a | ($w[2] // "") as $b
-                   | if $a == "api" then "gh api" + (if $b | path then " " + $b else "" end)
-                     elif $a | one_of(["pr", "issue", "auth", "repo", "run", "search"]) then
-                       "gh " + $a + (if $b | one_of(["view", "diff", "list", "comment",
-                         "checks", "status", "create", "edit", "review"]) then " " + $b
-                         else "" end)
-                     else "gh" end
+              | [($c | splits("[;&|<>\n]"))][0]
+              | [splits("[[:space:]]+") | select(length > 0)] as $w
+              | (($w[0] // "") | known(["gh", "git", "cd", "cat", "ls", "head", "tail", "wc", "grep",
+                  "rg", "find", "sed", "awk", "jq", "sort", "uniq", "diff", "echo", "printf", "test",
+                  "curl", "python", "python3", "uv", "just", "bash", "sh"]; "other command")) as $cmd
+              | (if $cmd == "gh" then
+                   ($w[1] | sub(["pr", "issue", "api", "auth", "repo", "run", "search"])) as $group
+                   | $group + (if $group | IN("", " api") then "" else
+                       $w[2] | sub(["view", "diff", "list", "comment", "checks", "status", "create",
+                         "edit", "review"]) end)
                  elif $cmd == "git" then
-                   ($w[1] // "") as $a
-                   | "git" + (if $a | one_of(["diff", "log", "show", "status", "merge-base",
-                       "rev-parse", "branch", "remote", "symbolic-ref", "fetch", "cat-file",
-                       "grep", "-C"]) then " " + $a else "" end)
-                 elif ($cmd | IN("cd", "cat", "ls", "head", "tail", "wc")) then
-                   [$cmd] + [$w[1:2][] | select(path)] | join(" ")
-                 else $cmd end) as $head
-              | "Bash: \($head)"
+                   $w[1] | sub(["diff", "log", "show", "status", "merge-base", "rev-parse", "branch",
+                     "remote", "symbolic-ref", "fetch", "cat-file", "grep", "-C"])
+                 else "" end) as $rest
+              | "Bash: \($cmd)\($rest)"
                 + (if $c | test("[;&|<>`\n]|\\$\\(") then " (chained, piped or redirected)"
                    else "" end)
             end;
