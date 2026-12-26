@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -144,6 +144,15 @@ def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHa
                 self.wfile.flush()
                 self.close_connection = True
                 return
+            if state.mode == "deep_json":
+                depth = 20000
+                payload = b"[" * depth + b"0" + b"]" * depth
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
 
             if path == "/api/health":
                 self._send_json(200, {"status": "ok", "ok": True})
@@ -163,8 +172,15 @@ def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHa
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            path, _, _ = self._record("POST")
+            path, _, body = self._record("POST")
             if path == "/api/context/semantic":
+                body_dict = (
+                    cast(dict[str, Any], body) if isinstance(body, dict) else None
+                )
+                q_val = body_dict.get("q") if body_dict is not None else None
+                if not isinstance(q_val, str) or not q_val.strip():
+                    self._send_json(400, {"error": "missing q"})
+                    return
                 self._send_json(
                     200,
                     {
@@ -282,6 +298,19 @@ def test_private_tag_and_secret_redaction_edge_cases() -> None:
     assert strip_private_tags("head <private>SECRET_TAIL") == "head "
     assert strip_private_tags("head <private attr='x' SECRET_TAIL") == "head "
 
+    # Unicode case-expanding characters (e.g. Turkish dotted İ) preserve offsets
+    assert strip_private_tags("İ<private>SECRET</private>") == "İ"
+    assert redact_secrets("İ<PRIVATE>SECRET</PRIVATE> ok") == "İ ok"
+
+    # Exhausting iteration limit on deeply reconstructed private tags fails closed
+    deep_reconstruct = "<private>SECRET</private>"
+    for _ in range(36):
+        deep_reconstruct = deep_reconstruct.replace(
+            "<private>", "<pri<private>x</private>vate>", 1
+        )
+    with pytest.raises(ClaudeMemError):
+        strip_private_tags(deep_reconstruct)
+
     # Linear-time safety on large malformed <private prefix and repeated </private>
     malformed = "<private " + ("x" * 20000)
     t0 = time.monotonic()
@@ -379,6 +408,8 @@ def test_worker_routes_headers_and_project_isolation(
     sem_res = client.semantic_context("  jwt auth  ")
     assert sem_res.ok is True
     assert state.requests[-1].path == "/api/context/semantic"
+    assert state.requests[-1].body["q"] == "jwt auth"
+    assert "query" not in state.requests[-1].body
     assert [item["id"] for item in sem_res.items] == [21]
 
     # 4. /api/timeline: anchor XOR query, ignores User Prompt #<n>, handles isError: true
@@ -493,6 +524,15 @@ def test_redirect_proxy_oversized_truncated_and_offline_degradation(
     trunc_health = client.health()
     assert trunc_health.ok is False
     assert trunc_health.error is not None and "Truncated" in trunc_health.error
+
+    state.mode = "deep_json"
+    default_limit_client = ClaudeMemClient(
+        ClaudeMemConfig(project="proj-a", worker_url=url, timeout_seconds=1.0)
+    )
+    deep_search = default_limit_client.search("test")
+    assert deep_search.ok is False and deep_search.offline is False
+    assert deep_search.items == []
+    assert deep_search.error is not None and "Invalid JSON" in deep_search.error
 
     # Unreachable loopback port degrades cleanly offline
     offline_client = ClaudeMemClient(
@@ -655,4 +695,95 @@ def test_claude_mem_plugin_escapes_xss_in_html_and_markdown() -> None:
             rendered_title = renderer.title_content(tm) or ""
             assert "<img" not in rendered_body.lower()
             assert "<img" not in rendered_title.lower()
+    reset_cache()
+
+
+def test_claude_mem_plugin_preserves_nontext_blocks_full_narrative_and_error_title() -> (
+    None
+):
+    reset_cache()
+    meta = MessageMeta.empty()
+    context: dict[str, ToolUseContent] = {}
+    tool_use = ToolUseContent(
+        type="tool_use",
+        id="cm_edge",
+        name="mcp__claude-mem__get_observations",
+        input={"ids": [1]},
+    )
+    create_tool_use_message(meta, tool_use, context)
+
+    # 1. Mixed text + non-text blocks fall back to generic ToolResultMessage
+    mixed = create_tool_result_message(
+        meta,
+        ToolResultContent(
+            type="tool_result",
+            tool_use_id=tool_use.id,
+            content=[
+                {"type": "text", "text": "Summary text"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo=",
+                    },
+                },
+            ],
+        ),
+        context,
+    ).content
+    assert not isinstance(mixed, ClaudeMemResultMessage)
+
+    # 2. Multi-line and >240 char narratives are preserved in full in both HTML & Markdown
+    long_tail = "TAIL_AFTER_240_" + ("z" * 260)
+    full_narrative = f"Reason line 1\nRequired follow-up\n{long_tail}"
+    obs_msg = create_tool_result_message(
+        meta,
+        ToolResultContent(
+            type="tool_result",
+            tool_use_id=tool_use.id,
+            content=[
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "observations": [
+                                {
+                                    "id": 7,
+                                    "title": "Detailed observation",
+                                    "narrative": full_narrative,
+                                }
+                            ]
+                        }
+                    ),
+                }
+            ],
+        ),
+        context,
+    ).content
+    assert isinstance(obs_msg, ClaudeMemResultMessage)
+    html = HtmlRenderer(image_export_mode="placeholder")
+    md = MarkdownRenderer()
+    obs_html = html.format_content(TemplateMessage(obs_msg))
+    obs_md = md.format_content(TemplateMessage(obs_msg))
+    assert "Required follow-up" in obs_html
+    assert long_tail in obs_html
+    assert "Required follow-up" in obs_md
+    assert long_tail in obs_md
+
+    # 3. Error results retain "Error" title while successful results keep empty title
+    err_msg = create_tool_result_message(
+        meta,
+        ToolResultContent(
+            type="tool_result",
+            tool_use_id=tool_use.id,
+            is_error=True,
+            content="Request rejected",
+        ),
+        context,
+    ).content
+    assert isinstance(err_msg, ClaudeMemResultMessage)
+    assert md.title_content(TemplateMessage(err_msg)) == "Error"
+    assert html.title_content(TemplateMessage(err_msg)) == "Error"
+    assert md.title_content(TemplateMessage(obs_msg)) == ""
     reset_cache()

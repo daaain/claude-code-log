@@ -80,6 +80,8 @@ def _result_body(content: ToolResultMessage) -> Optional[str]:
             text = block.get("text")
             if isinstance(text, str) and text:
                 parts.append(text)
+        else:
+            return None
     joined = "\n".join(parts)
     return joined if joined.strip() else None
 
@@ -128,8 +130,8 @@ def _format_observation_entry(entry: dict[str, Any]) -> str:
         or entry.get("summary")
     )
     if isinstance(body_val, str) and body_val.strip():
-        snippet = body_val.strip().splitlines()[0][:240]
-        lines.append(f"  {safe_markdown_inline(snippet)}")
+        for raw_line in body_val.strip().splitlines():
+            lines.append(f"  {safe_markdown_inline(raw_line)}" if raw_line else "")
     return "\n".join(lines)
 
 
@@ -241,7 +243,7 @@ class ClaudeMemResultMessage(ToolResultMessage):
         return _format_result_markdown(self) or ""
 
     def title(self, _renderer: Renderer, _message: TemplateMessage) -> str:
-        return ""
+        return "Error" if self.is_error else ""
 
 
 class ClaudeMemInputTransformer:

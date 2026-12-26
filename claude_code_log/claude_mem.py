@@ -170,19 +170,22 @@ def _scan_private_tags(text: str) -> list[_PrivateTagToken]:
 
     Tracks single/double quotes inside tag attributes so quoted ``<`` or ``>``
     characters (e.g. ``<private reason="x<y">``) never break tag matching.
+    Searches directly on ``text`` so Unicode case-expansion (e.g. ``İ``)
+    never shifts character offsets.
     """
-    lower = text.lower()
     n = len(text)
     tokens: list[_PrivateTagToken] = []
     i = 0
     while i < n:
-        idx = lower.find("<", i)
+        idx = text.find("<", i)
         if idx == -1:
             break
-        if lower.startswith("<private", idx):
+        open_cand = text[idx : idx + 8]
+        close_cand = text[idx : idx + 9]
+        if open_cand.isascii() and open_cand.lower() == "<private":
             kind_base = "open"
             after_name = idx + 8
-        elif lower.startswith("</private", idx):
+        elif close_cand.isascii() and close_cand.lower() == "</private":
             kind_base = "close"
             after_name = idx + 9
         else:
@@ -330,6 +333,11 @@ def strip_private_tags(text: str) -> str:
             continue
 
         break
+    else:
+        if _scan_private_tags(current):
+            raise ClaudeMemError(
+                "private-tag redaction exceeded maximum iterations; refusing potentially unredacted content"
+            )
     return current
 
 
@@ -697,7 +705,7 @@ class ClaudeMemClient:
         try:
             text = raw_bytes.decode("utf-8")
             parsed: Any = json.loads(text) if text.strip() else cast(dict[str, Any], {})
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             return _HttpResponse(
                 ok=False,
                 offline=False,
@@ -799,7 +807,7 @@ class ClaudeMemClient:
             return self.search(stripped, obs_type=obs_type, limit=limit)
 
         body: dict[str, Any] = {
-            "query": stripped,
+            "q": stripped,
             "project": self.config.project,
         }
         if limit is not None:
