@@ -113,7 +113,9 @@ def project_from_directory(path: str | Path) -> str:
     return f"{base}-{digest}"
 
 
-def validate_worker_url(worker_url: str, *, allow_remote: bool = False) -> str:
+def validate_worker_url(
+    worker_url: str, *, allow_remote: bool = False, has_credentials: bool = False
+) -> str:
     """Validate that ``worker_url`` is http(s) and loopback unless ``allow_remote``."""
     if not worker_url.strip():
         raise ClaudeMemError("worker_url must be a non-empty URL string")
@@ -132,18 +134,22 @@ def validate_worker_url(worker_url: str, *, allow_remote: bool = False) -> str:
     if not hostname:
         raise ClaudeMemError("worker_url must include a valid hostname")
 
-    if not allow_remote:
-        host_lower = hostname.lower()
-        is_loopback = host_lower in _LOOPBACK_HOSTS
-        if not is_loopback:
-            try:
-                is_loopback = ipaddress.ip_address(host_lower).is_loopback
-            except ValueError:
-                is_loopback = False
-        if not is_loopback:
-            raise ClaudeMemError(
-                f"non-loopback worker_url {hostname!r} rejected unless allow_remote=True"
-            )
+    host_lower = hostname.lower()
+    is_loopback = host_lower in _LOOPBACK_HOSTS
+    if not is_loopback:
+        try:
+            is_loopback = ipaddress.ip_address(host_lower).is_loopback
+        except ValueError:
+            is_loopback = False
+
+    if not allow_remote and not is_loopback:
+        raise ClaudeMemError(
+            f"non-loopback worker_url {hostname!r} rejected unless allow_remote=True"
+        )
+    if has_credentials and not is_loopback and scheme != "https":
+        raise ClaudeMemError(
+            "non-loopback worker_url with credentials requires https://"
+        )
 
     path = parsed.path.rstrip("/")
     return urllib.parse.urlunsplit((scheme, parsed.netloc, path, "", ""))
@@ -379,7 +385,7 @@ def _filter_items_by_project(
             continue
         item = cast(dict[str, Any], raw)
         item_project = item.get("project")
-        if item_project is not None and str(item_project) != project:
+        if not isinstance(item_project, str) or item_project.strip() != project:
             continue
         filtered.append(item)
     return filtered
@@ -461,12 +467,17 @@ class ClaudeMemConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "project", validate_project(self.project))
+        validated_token = _validate_token(self.token)
+        object.__setattr__(self, "token", validated_token)
         object.__setattr__(
             self,
             "worker_url",
-            validate_worker_url(self.worker_url, allow_remote=self.allow_remote),
+            validate_worker_url(
+                self.worker_url,
+                allow_remote=self.allow_remote,
+                has_credentials=validated_token is not None,
+            ),
         )
-        object.__setattr__(self, "token", _validate_token(self.token))
         if self.timeout_seconds <= 0:
             raise ClaudeMemError("timeout_seconds must be positive")
         if (
@@ -497,6 +508,8 @@ class ClaudeMemSearchResult:
     ok: bool
     offline: bool = False
     items: list[dict[str, Any]] = field(default_factory=lambda: list[dict[str, Any]]())
+    context: str = ""
+    observation_ids: list[int] = field(default_factory=lambda: list[int]())
     raw: Any = None
     error: Optional[str] = None
 
@@ -705,7 +718,12 @@ class ClaudeMemClient:
         try:
             text = raw_bytes.decode("utf-8")
             parsed: Any = json.loads(text) if text.strip() else cast(dict[str, Any], {})
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
             return _HttpResponse(
                 ok=False,
                 offline=False,
@@ -795,15 +813,18 @@ class ClaudeMemClient:
         limit: Optional[int] = None,
         obs_type: Optional[str] = None,
     ) -> ClaudeMemSearchResult:
-        """Query ``POST /api/context/semantic`` if ``len(query.strip()) >= 3``.
+        """Query ``POST /api/context/semantic`` if ``len(query.strip()) >= 20``.
 
-        Falls back to ``GET /api/search?format=json`` for 1-2 char queries, or
-        returns an empty result when ``query.strip()`` is empty.
+        The pinned ``claude-mem@17.18.1`` worker requires at least 20 characters
+        for semantic search (returning empty ``{context: "", count: 0}`` below
+        that threshold). Shorter non-empty queries fall back cleanly to
+        ``GET /api/search?format=json``, and blank queries return an empty
+        result without network calls.
         """
         stripped = query.strip()
         if not stripped:
             return ClaudeMemSearchResult(ok=True, offline=False, items=[], raw={})
-        if len(stripped) < 3:
+        if len(stripped) < 20:
             return self.search(stripped, obs_type=obs_type, limit=limit)
 
         body: dict[str, Any] = {
@@ -821,10 +842,28 @@ class ClaudeMemClient:
                 ok=False, offline=resp.offline, error=resp.error
             )
 
-        items = _extract_items_list(resp.payload)
-        filtered = _filter_items_by_project(items, self.config.project)
+        raw_payload: Any = resp.payload
+        items = _filter_items_by_project(
+            _extract_items_list(raw_payload), self.config.project
+        )
+        context_text = ""
+        obs_ids: list[int] = []
+        if isinstance(raw_payload, dict):
+            payload_dict = cast(dict[str, Any], raw_payload)
+            raw_ctx = payload_dict.get("context")
+            if isinstance(raw_ctx, str):
+                context_text = raw_ctx
+                if context_text.strip():
+                    obs_ids = _extract_observation_ids(
+                        {"text": context_text}, project=self.config.project
+                    )
         return ClaudeMemSearchResult(
-            ok=True, offline=False, items=filtered, raw=resp.payload
+            ok=True,
+            offline=False,
+            items=items,
+            context=context_text,
+            observation_ids=obs_ids,
+            raw=raw_payload,
         )
 
     def timeline(

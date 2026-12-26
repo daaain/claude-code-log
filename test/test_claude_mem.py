@@ -79,6 +79,12 @@ class _MockWorkerState:
             ],
         }
         self.save_response: dict[str, Any] = {"success": True, "saved": True, "id": 77}
+        self.semantic_payload: dict[str, Any] = {
+            "observations": [
+                {"id": 21, "project": "proj-a", "title": "Semantic A"},
+                {"id": 22, "project": "proj-b", "title": "Semantic B"},
+            ]
+        }
 
 
 def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -153,6 +159,14 @@ def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHa
                 self.end_headers()
                 self.wfile.write(payload)
                 return
+            if state.mode == "huge_int_json":
+                payload = b'{"big": ' + (b"9" * 5000) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
 
             if path == "/api/health":
                 self._send_json(200, {"status": "ok", "ok": True})
@@ -181,15 +195,7 @@ def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHa
                 if not isinstance(q_val, str) or not q_val.strip():
                     self._send_json(400, {"error": "missing q"})
                     return
-                self._send_json(
-                    200,
-                    {
-                        "observations": [
-                            {"id": 21, "project": "proj-a", "title": "Semantic A"},
-                            {"id": 22, "project": "proj-b", "title": "Semantic B"},
-                        ]
-                    },
-                )
+                self._send_json(200, state.semantic_payload)
             elif path == "/api/observations/batch":
                 items = [
                     {"id": 12, "project": "proj-a", "title": "Batch 12"},
@@ -239,6 +245,17 @@ def test_loopback_and_project_validation_fail_closed() -> None:
         validate_worker_url("https://example.com:37777", allow_remote=True)
         == "https://example.com:37777"
     )
+    with pytest.raises(ClaudeMemError):
+        validate_worker_url(
+            "http://example.com:37777", allow_remote=True, has_credentials=True
+        )
+    with pytest.raises(ClaudeMemError):
+        ClaudeMemConfig(
+            project="proj-a",
+            worker_url="http://example.com:37777",
+            allow_remote=True,
+            token="secret-tok",
+        )
     with pytest.raises(ClaudeMemError):
         validate_worker_url("http://user:pass@127.0.0.1:37777")
     with pytest.raises(ClaudeMemError):
@@ -399,17 +416,40 @@ def test_worker_routes_headers_and_project_isolation(
     assert s_req.headers["x-claude-mem-token"] == "secret-tok"
     assert s_req.headers["authorization"] == "Bearer secret-tok"
 
-    # 3. /api/context/semantic only for len(query.strip()) >= 3; short falls back to /api/search
-    short_res = client.semantic_context("ab")
-    assert short_res.ok is True
-    assert state.requests[-1].path == "/api/search"
+    # 3. /api/context/semantic only for len(query.strip()) >= 20; 1-19 char queries fall back to /api/search
+    for short_query in ("ab", "jwt", "short 19 char query"):
+        short_res = client.semantic_context(short_query)
+        assert short_res.ok is True
+        assert state.requests[-1].path == "/api/search"
     empty_res = client.semantic_context("   ")
     assert empty_res.ok is True and empty_res.items == []
-    sem_res = client.semantic_context("  jwt auth  ")
-    assert sem_res.ok is True
+
+    # 3a. Worker {context, count} payload populates context + observation_ids without un-tagged items
+    state.semantic_payload = {
+        "context": "## Relevant Past Work\n- #21 Semantic A\nUser Prompt #999: ignored",
+        "count": 1,
+    }
+    sem_ctx_res = client.semantic_context("  jwt authentication token rotation  ")
+    assert sem_ctx_res.ok is True
     assert state.requests[-1].path == "/api/context/semantic"
-    assert state.requests[-1].body["q"] == "jwt auth"
+    assert state.requests[-1].body["q"] == "jwt authentication token rotation"
+    assert state.requests[-1].body["project"] == "proj-a"
     assert "query" not in state.requests[-1].body
+    assert "Semantic A" in sem_ctx_res.context
+    assert sem_ctx_res.observation_ids == [21]
+    assert sem_ctx_res.items == []
+
+    # 3b. Structured observation payloads still filter strictly by project (dropping missing/null/mismatched)
+    state.semantic_payload = {
+        "observations": [
+            {"id": 21, "project": "proj-a", "title": "Semantic A"},
+            {"id": 22, "project": "proj-b", "title": "Semantic B"},
+            {"id": 23, "project": None, "title": "Null Project"},
+            {"id": 24, "title": "Missing Project"},
+        ]
+    }
+    sem_res = client.semantic_context("  jwt authentication token rotation  ")
+    assert sem_res.ok is True
     assert [item["id"] for item in sem_res.items] == [21]
 
     # 4. /api/timeline: anchor XOR query, ignores User Prompt #<n>, handles isError: true
@@ -533,6 +573,12 @@ def test_redirect_proxy_oversized_truncated_and_offline_degradation(
     assert deep_search.ok is False and deep_search.offline is False
     assert deep_search.items == []
     assert deep_search.error is not None and "Invalid JSON" in deep_search.error
+
+    state.mode = "huge_int_json"
+    huge_search = default_limit_client.search("test")
+    assert huge_search.ok is False and huge_search.offline is False
+    assert huge_search.items == []
+    assert huge_search.error is not None and "Invalid JSON" in huge_search.error
 
     # Unreachable loopback port degrades cleanly offline
     offline_client = ClaudeMemClient(
