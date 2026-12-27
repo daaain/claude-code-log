@@ -413,7 +413,13 @@ def _extract_observation_ids(
     def _scan_text(text: str) -> None:
         cleaned = _USER_PROMPT_HEADING_RE.sub("", text)
         for match in _OBS_ID_HASH_RE.finditer(cleaned):
-            _add(int(match.group(1)))
+            digits = match.group(1)
+            if len(digits) > 19:
+                continue
+            try:
+                _add(int(digits))
+            except ValueError:
+                continue
 
     if isinstance(payload, dict):
         obj = cast(dict[str, Any], payload)
@@ -636,7 +642,11 @@ class ClaudeMemClient:
                     for raw_cl in raw_cl_values:
                         for part in raw_cl.split(","):
                             part_stripped = part.strip()
-                            if not part_stripped or not part_stripped.isdigit():
+                            if (
+                                not part_stripped
+                                or not part_stripped.isdigit()
+                                or len(part_stripped) > 20
+                            ):
                                 return _HttpResponse(
                                     ok=False,
                                     offline=False,
@@ -644,7 +654,16 @@ class ClaudeMemClient:
                                     payload=None,
                                     error=f"Invalid Content-Length header: {raw_cl!r}",
                                 )
-                            parsed_lengths.add(int(part_stripped))
+                            try:
+                                parsed_lengths.add(int(part_stripped))
+                            except ValueError:
+                                return _HttpResponse(
+                                    ok=False,
+                                    offline=False,
+                                    status_code=status_code,
+                                    payload=None,
+                                    error=f"Invalid Content-Length header: {raw_cl!r}",
+                                )
                     if len(parsed_lengths) != 1:
                         return _HttpResponse(
                             ok=False,

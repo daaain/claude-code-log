@@ -167,6 +167,13 @@ def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHa
                 self.end_headers()
                 self.wfile.write(payload)
                 return
+            if state.mode == "huge_content_length":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "9" * 5000)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
 
             if path == "/api/health":
                 self._send_json(200, {"status": "ok", "ok": True})
@@ -439,6 +446,16 @@ def test_worker_routes_headers_and_project_isolation(
     assert sem_ctx_res.observation_ids == [21]
     assert sem_ctx_res.items == []
 
+    # 3aa. Oversized numeric ID in semantic context skips malformed #999... without crashing
+    state.semantic_payload = {
+        "context": "#" + ("9" * 5000) + "\n- #21 Valid Item",
+        "count": 1,
+    }
+    sem_huge_id = client.semantic_context("  jwt authentication token rotation  ")
+    assert sem_huge_id.ok is True
+    assert sem_huge_id.observation_ids == [21]
+    assert "Valid Item" in sem_huge_id.context
+
     # 3b. Structured observation payloads still filter strictly by project (dropping missing/null/mismatched)
     state.semantic_payload = {
         "observations": [
@@ -579,6 +596,15 @@ def test_redirect_proxy_oversized_truncated_and_offline_degradation(
     assert huge_search.ok is False and huge_search.offline is False
     assert huge_search.items == []
     assert huge_search.error is not None and "Invalid JSON" in huge_search.error
+
+    state.mode = "huge_content_length"
+    huge_cl_search = default_limit_client.search("test")
+    assert huge_cl_search.ok is False and huge_cl_search.offline is False
+    assert huge_cl_search.items == []
+    assert (
+        huge_cl_search.error is not None
+        and "Invalid Content-Length header" in huge_cl_search.error
+    )
 
     # Unreachable loopback port degrades cleanly offline
     offline_client = ClaudeMemClient(
