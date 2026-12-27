@@ -18,9 +18,9 @@ if [[ -z ${EXECUTION_FILE:-} || ! -f $EXECUTION_FILE ]]; then
   exit 0
 fi
 
-findings=$(jq -c '[.[] | select(.type == "result")] | last | .structured_output.private_findings' \
-  "$EXECUTION_FILE")
-if [[ -z $findings || $findings == null ]]; then
+findings=$(jq -c '[.[] | select(.type == "result")] | last | .structured_output.private_findings
+  | arrays' "$EXECUTION_FILE")
+if [[ -z $findings ]]; then
   echo "::error::the review's structured output is missing from its execution file"
   exit 1
 fi
@@ -36,28 +36,34 @@ for state in triage draft closed; do
     --jq '.[].description // ""' >>"$known"
 done
 
+# One that can't be filed doesn't hold up the rest, but fails the step at the end, so the review
+# isn't marked as done and the next run finds it again.
+failed=
 while read -r finding; do
-  path=$(jq -r '.path' <<<"$finding")
-  path=${path#./}
-  path=${path#/}
-  symbol=$(jq -r '.symbol | gsub("^\\s+|\\s+$"; "")' <<<"$finding")
-  cwe=$(jq -r '.cwe | ascii_upcase | gsub("\\s"; "")' <<<"$finding")
-  [[ $cwe =~ ^CWE-[0-9]+$ ]] || cwe=CWE-UNKNOWN
-  marker="Fingerprint: \`$path::$symbol::$cwe\`"
-
+  # shellcheck disable=SC2016 # jq variables and markdown backticks, not the shell's
+  if ! report=$(jq -c --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '
+      (.path | ltrimstr("./") | ltrimstr("/")) as $path
+      | (.symbol | gsub("^\\s+|\\s+$"; "")) as $symbol
+      | (.cwe | ascii_upcase | gsub("\\s"; "")
+         | if test("^CWE-[0-9]+$") then . else "CWE-UNKNOWN" end) as $cwe
+      | "Fingerprint: `\($path)::\($symbol)::\($cwe)`" as $marker
+      | {$marker, body: ({
+          summary, severity,
+          description: "\(.description)\n\n---\nReported by the Claude PR review of #\($pr) at `\($sha)`.\n\($marker)",
+          vulnerabilities: [{package: {ecosystem: "pip", name: "claude-code-log"}}]
+        } + (if $cwe == "CWE-UNKNOWN" then {} else {cwe_ids: [$cwe]} end))}' <<<"$finding"); then
+    failed=1
+    continue
+  fi
+  marker=$(jq -r '.marker' <<<"$report")
   if grep -qF -- "$marker" "$known"; then
     continue
   fi
-
-  jq -n --argjson f "$finding" --arg marker "$marker" --arg cwe "$cwe" \
-    --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '
-    {
-      summary: $f.summary,
-      description: "\($f.description)\n\n---\nReported by the Claude PR review of #\($pr) at `\($sha)`.\n\($marker)",
-      severity: $f.severity,
-      vulnerabilities: [{package: {ecosystem: "pip", name: "claude-code-log"}}]
-    } + (if $cwe == "CWE-UNKNOWN" then {} else {cwe_ids: [$cwe]} end)' |
-    gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - \
-      >/dev/null
-  printf '%s\n' "$marker" >>"$known"
+  if jq -c '.body' <<<"$report" |
+    gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - >/dev/null; then
+    printf '%s\n' "$marker" >>"$known"
+  else
+    failed=1
+  fi
 done < <(jq -c '.[]' <<<"$findings")
+[[ -z $failed ]]

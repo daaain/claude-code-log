@@ -290,6 +290,15 @@ The workflow needs, in Settings → Secrets and variables → Actions:
   GitHub App whose only permission is "Repository security advisories: Read and
   write", installed on this repository alone
 
+[This link](https://github.com/settings/apps/new?name=claude-code-log-advisories&description=Files%20the%20Claude%20PR%20review%27s%20private%20findings&url=https%3A%2F%2Fgithub.com%2Fdaaain%2Fclaude-code-log&public=false&webhook_active=false&repository_advisories=write)
+fills in the form for that app. Then generate a private key, install the app on
+this repository, and set both (deleting the key file afterwards):
+
+```bash
+gh variable set ADVISORY_APP_CLIENT_ID --body "<client id>"
+gh secret set ADVISORY_APP_PRIVATE_KEY < <file>.pem
+```
+
 `test/test_claude_pr_review.py` runs the workflow's steps against a fake `gh`.
 
 ### Testing Resources

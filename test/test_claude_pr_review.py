@@ -28,19 +28,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Logs every call; answers GETs from $FAKE_GH/<name>.json through the caller's own --jq filter,
-# and keeps what a write sends on stdin. Fails a call that matches $FAKE_GH_FAIL.
+# and keeps what a write sends on stdin. Fails a call that matches $FAKE_GH_FAIL,
+# and a submission whose body contains $FAKE_GH_REJECT. <name>.page2.json needs --paginate.
 _FAKE_GH = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_GH/calls"
 if [ -n "${FAKE_GH_FAIL-}" ] && [[ "$*" == *"$FAKE_GH_FAIL"* ]]; then
   echo "gh: failed: $*" >&2; exit 1
 fi
 case "$*" in
-  *"--body-file -"* | *"--input -"*) cat >>"$FAKE_GH/sent"; exit 0 ;;
+  *"--body-file -"* | *"--input -"*)
+    body=$(cat; printf x); body=${body%x}
+    [ -z "${FAKE_GH_REJECT-}" ] || [[ "$body" != *"$FAKE_GH_REJECT"* ]] || exit 1
+    printf '%s' "$body" >>"$FAKE_GH/sent"; exit 0 ;;
   *"/comments?"*) file=comments.json ;;
   *"/security-advisories?state="*) args=$*; args=${args#*state=}; file=${args%%&*}.json ;;
   *) file=empty.json ;;
 esac
+next=
+[[ "$*" != *--paginate* ]] || next=$FAKE_GH/${file%.json}.page2.json
 while [ $# -gt 0 ]; do [ "$1" = --jq ] && filter=$2; shift; done
+[ ! -f "$next" ] || jq -r "$filter" "$next"
 [ -f "$FAKE_GH/$file" ] || { echo '[]' | jq -r "$filter"; exit; }
 jq -r "$filter" "$FAKE_GH/$file"
 """
@@ -366,7 +373,7 @@ _FINDING = {
 
 class TestReportPrivateFindings:
     def _report(
-        self, runner: _Runner, tmp_path: Path, failing: str = ""
+        self, runner: _Runner, tmp_path: Path, failing: str = "", rejecting: str = ""
     ) -> subprocess.CompletedProcess[str]:
         return runner.run(
             f'bash "{_REPORT_SCRIPT}"',
@@ -374,6 +381,7 @@ class TestReportPrivateFindings:
             PR_NUMBER="7",
             HEAD_SHA="a" * 40,
             FAKE_GH_FAIL=failing,
+            FAKE_GH_REJECT=rejecting,
         )
 
     def test_files_a_finding_and_logs_nothing_about_it(
@@ -406,6 +414,30 @@ class TestReportPrivateFindings:
         runner.claude_returned({"review": "", "private_findings": [_FINDING]})
         assert self._report(runner, tmp_path).returncode == 0
         assert runner.sent.count("SECRET summary") == filed
+
+    def test_reads_every_page_of_the_advisories(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        known = "Fingerprint: `claude_code_log/x.py::Class.method::CWE-79`"
+        (runner.dir / "closed.page2.json").write_text(
+            json.dumps([{"description": known}]), "utf-8"
+        )
+        runner.claude_returned({"review": "", "private_findings": [_FINDING]})
+        assert self._report(runner, tmp_path).returncode == 0
+        assert runner.sent == ""
+
+    # GitHub turning one down, every run, must not keep the ones after it from being filed.
+    @pytest.mark.parametrize("bad", [{"summary": "REJECTED"}, {"symbol": ["x"]}])
+    def test_one_bad_finding_does_not_hold_up_the_next(
+        self, runner: _Runner, tmp_path: Path, bad: dict[str, Any]
+    ) -> None:
+        findings = [{**_FINDING, **bad}, {**_FINDING, "symbol": "other"}]
+        runner.claude_returned({"review": "", "private_findings": findings})
+        result = self._report(runner, tmp_path, rejecting="REJECTED")
+        assert runner.sent.count("SECRET summary") == 1
+        assert "::other::CWE-79`" in runner.sent
+        assert result.returncode == 1  # so the footer is left off
+        assert "::error::" in result.stdout
 
     def test_a_failure_does_not_say_whether_there_was_a_finding(
         self, runner: _Runner, tmp_path: Path
@@ -449,8 +481,9 @@ class TestReportPrivateFindings:
     def test_fails_when_there_is_no_structured_output(
         self, runner: _Runner, tmp_path: Path
     ) -> None:
-        runner.claude_returned(None)
-        assert self._report(runner, tmp_path).returncode != 0
+        for output in (None, {"private_findings": "none"}):
+            runner.claude_returned(output)
+            assert self._report(runner, tmp_path).returncode != 0
 
 
 class TestFilePrivateFindings:
