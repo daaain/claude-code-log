@@ -1896,11 +1896,16 @@ cached per `(path, mtime_ns, size)` but only once the file's mtime is a
 second old — a file being written right now is re-read, which is exactly
 the case the header exists for. On Windows an `open` landing while
 `atomic_write_text` swaps the file in can raise `PermissionError`, which
-the stock handler answers with a 404; so `server.py` first opens the file
-with the writer's own retry (`utils.retry_on_sharing_violation`) and holds
-it while the stock handler serves it, because Windows will not replace a
-file that is held open. On a change the page re-fetches and
-either **patches** or **swaps**.
+the stock handler answers with a 404. To avoid that race, `server.py`
+opens the file with the writer's own retry (`utils.retry_on_sharing_violation`)
+and holds it until the stock handler has opened it and sent the headers.
+For a GET of an HTML page or `recent-data.js` on Windows, the server
+copies the response from that same open file and closes it before sending
+the body. A slow client can then finish reading one revision while the
+writer replaces it (#396). Snapshots up to 8 MiB stay in memory. Larger
+ones spill to a temporary file that closes with the response. POSIX
+allows replacement during a read, so it streams the file directly.
+On a change the page re-fetches and either **patches** or **swaps**.
 
 **Patching** applies when the new render's node-key sequence *extends*
 the one on screen: the nodes whose own markup changed are replaced, new

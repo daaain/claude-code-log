@@ -39,8 +39,10 @@ import hashlib
 import http.server
 import json
 import os
+import shutil
 import stat
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -74,6 +76,11 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1", ""})
 # whatever the resolution. Below that, re-hash: an actively-written page
 # is exactly the case this header exists for.
 _REVISION_SETTLE_NS = 1_000_000_000
+
+# On Windows a slow download can outlast the writer's sharing retry (#396).
+# Keep small responses in memory and spill larger ones to a temporary file.
+# POSIX can replace an open file, so it needs no snapshot.
+_SNAPSHOT_MEMORY_LIMIT = 8 << 20 if os.name == "nt" else None
 
 
 class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
@@ -240,7 +247,7 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 pin.close()
 
     def _pin_file(self, path: str) -> Optional[BinaryIO]:
-        """Open ``path`` past a concurrent swap, and hold it while serving.
+        """Open ``path`` past a concurrent swap, and hold it through send_head.
 
         The stock `send_head` answers any `OSError` from its `open` with a
         404. On Windows an `open` landing while `atomic_write_text` swaps
@@ -258,6 +265,28 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return retry_on_sharing_violation(lambda: open(path, "rb"))
         except OSError:
             return None
+
+    def copyfile(self, source: Any, outputfile: Any) -> None:
+        """Close a live page before a slow client can block its next rewrite."""
+        limit = _SNAPSHOT_MEMORY_LIMIT
+        if limit is None:
+            return super().copyfile(source, outputfile)
+
+        from .recent import RECENT_DATA
+
+        # Watch rewrites the HTML pages and their recent-sessions data.
+        # Stream other files (including large images) directly as usual.
+        name = os.path.basename(getattr(source, "name", "")).lower()
+        if not name.endswith((".html", ".htm")) and name != RECENT_DATA:
+            return super().copyfile(source, outputfile)
+
+        # Use the handle send_head opened, so the body still matches the
+        # headers even if the writer replaces the page during the transfer.
+        with tempfile.SpooledTemporaryFile(max_size=limit) as snapshot:
+            with source:
+                shutil.copyfileobj(source, snapshot)
+            snapshot.seek(0)
+            super().copyfile(snapshot, outputfile)
 
     def end_headers(self) -> None:
         if self._revision is not None:
