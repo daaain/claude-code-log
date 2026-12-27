@@ -47,9 +47,8 @@ esac
 next=
 [[ "$*" != *--paginate* ]] || next=$FAKE_GH/${file%.json}.page2.json
 while [ $# -gt 0 ]; do [ "$1" = --jq ] && filter=$2; shift; done
+if [ -f "$FAKE_GH/$file" ]; then jq -r "$filter" "$FAKE_GH/$file"; else echo '[]' | jq -r "$filter"; fi
 [ ! -f "$next" ] || jq -r "$filter" "$next"
-[ -f "$FAKE_GH/$file" ] || { echo '[]' | jq -r "$filter"; exit; }
-jq -r "$filter" "$FAKE_GH/$file"
 """
 
 
@@ -269,6 +268,34 @@ class TestChangesSinceLastReview:
         assert "a first pass" in since
 
 
+class TestListThePublishedAdvisories:
+    """Claude must be able to tell "none" from "couldn't look"."""
+
+    def _listed(self, runner: _Runner, tmp_path: Path, curl: str, failing: str) -> str:
+        fake = runner.dir / "curl"
+        fake.write_text(f"#!/usr/bin/env bash\n{curl}\n", encoding="utf-8")
+        fake.chmod(0o755)
+        result = runner.step(
+            "List the published advisories", tmp_path, FAKE_GH_FAIL=failing
+        )
+        assert result.returncode == 0, result.stderr
+        return (tmp_path / ".pr-review-published-advisories.md").read_text("utf-8")
+
+    def test_none(self, runner: _Runner, tmp_path: Path) -> None:
+        assert self._listed(runner, tmp_path, "exit 1", failing="") == ""
+
+    def test_without_a_token_when_gh_fails(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        advisory = '[{"ghsa_id": "GHSA-1", "summary": "s", "description": "d"}]'
+        curl = f"echo '{advisory}'"
+        assert "GHSA-1" in self._listed(runner, tmp_path, curl, failing="advisories")
+
+    def test_says_when_both_fail(self, runner: _Runner, tmp_path: Path) -> None:
+        text = self._listed(runner, tmp_path, "exit 22", failing="advisories")
+        assert "could not be listed" in text
+
+
 class TestPostTheReview:
     STEP = "Post the review"
 
@@ -469,6 +496,34 @@ class TestReportPrivateFindings:
         runner.claude_returned({"review": "", "private_findings": [_FINDING] * 2})
         assert self._report(runner, tmp_path).returncode == 0
         assert runner.sent.count("SECRET summary") == 1
+
+    # A flaw of the same type in the same function has the same fingerprint.
+    def test_files_two_flaws_of_one_type_in_one_function(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        findings = [_FINDING, {**_FINDING, "summary": "SECRET second"}]
+        runner.claude_returned({"review": "", "private_findings": findings})
+        assert self._report(runner, tmp_path).returncode == 0
+        assert "SECRET summary" in runner.sent
+        assert "SECRET second" in runner.sent
+
+    # grep takes each line of a pattern as one of its own.
+    @pytest.mark.parametrize("field", ["path", "symbol"])
+    def test_a_line_break_does_not_match_another_finding(
+        self, runner: _Runner, tmp_path: Path, field: str
+    ) -> None:
+        known = "Fingerprint: `a::b::CWE-79`\nFingerprint: `other::b::CWE-79`"
+        (runner.dir / "triage.json").write_text(
+            json.dumps([{"description": known}]), "utf-8"
+        )
+        finding = {**_FINDING, "path": "x", "symbol": "b", field: "x\r\nb"}
+        if field == "path":
+            finding["path"] = "Fingerprint: `a\n"
+        runner.claude_returned({"review": "", "private_findings": [finding]})
+        assert self._report(runner, tmp_path).returncode == 0
+        assert runner.sent.count("SECRET summary") == 1
+        marker = json.loads(runner.sent)["description"].splitlines()[-1]
+        assert marker.startswith("Fingerprint: `")
 
     def test_the_log_is_the_same_with_and_without_a_finding(
         self, runner: _Runner, tmp_path: Path
@@ -766,6 +821,10 @@ class TestWhatClaudeMayDo:
             if "uses" in step:
                 ref = step["uses"].split("@")[1]
                 assert len(ref) == 40 and int(ref, 16)
+
+    def test_the_uv_that_runs_beside_the_secrets_is_pinned(self) -> None:
+        version = _steps()["Install uv"]["with"]["version"]
+        assert re.fullmatch(r"\d+\.\d+\.\d+", version)
 
     def test_the_prompt_names_the_files_the_workflow_writes(self) -> None:
         prompt = _PROMPT.read_text(encoding="utf-8")

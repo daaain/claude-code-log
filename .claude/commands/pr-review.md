@@ -98,8 +98,8 @@ git instead:
 1. `git fetch --no-tags origin pull/<number>/head` brings the commit in without touching any branch.
    It works for forks too.
 2. Read files with `git show <pinned-sha>:<path>`, and search with
-   `git grep -n <pattern> <pinned-sha> -- <paths>`. Read, Glob and Grep show whatever branch is
-   checked out here, which is not the PR: use them only for files the PR doesn't touch.
+   `git grep -n <pattern> <pinned-sha> -- <paths>`, the files the PR doesn't touch included. Read,
+   Glob and Grep show whatever branch is checked out here, where those can differ too.
 
 Briefly tell the user which mode you're in (e.g. "PR #123 was found — I'll post the review there"
 or "no PR for this branch, so I'm reviewing the diff against origin/main and printing it here").

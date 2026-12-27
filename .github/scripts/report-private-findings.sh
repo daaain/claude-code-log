@@ -42,8 +42,9 @@ failed=
 while read -r finding; do
   # shellcheck disable=SC2016 # jq variables and markdown backticks, not the shell's
   if ! report=$(jq -c --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '
-      (.path | ltrimstr("./") | ltrimstr("/")) as $path
-      | (.symbol | gsub("^\\s+|\\s+$"; "")) as $symbol
+      def line: gsub("\\s+"; " ") | gsub("^ | $"; ""); # grep below reads a marker by line
+      (.path | line | ltrimstr("./") | ltrimstr("/")) as $path
+      | (.symbol | line) as $symbol
       | (.cwe | ascii_upcase | gsub("\\s"; "")
          | if test("^CWE-[0-9]+$") then . else "CWE-UNKNOWN" end) as $cwe
       | "Fingerprint: `\($path)::\($symbol)::\($cwe)`" as $marker
@@ -59,11 +60,9 @@ while read -r finding; do
   if grep -qF -- "$marker" "$known"; then
     continue
   fi
-  if jq -c '.body' <<<"$report" |
-    gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - >/dev/null; then
-    printf '%s\n' "$marker" >>"$known"
-  else
+  # Not added to the known ones: two flaws of one type in one function share a fingerprint.
+  jq -c '.body' <<<"$report" |
+    gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - >/dev/null ||
     failed=1
-  fi
-done < <(jq -c '.[]' <<<"$findings")
+done < <(jq -c 'unique | .[]' <<<"$findings")
 [[ -z $failed ]]

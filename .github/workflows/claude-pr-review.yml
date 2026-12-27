@@ -87,6 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           url="repos/$GITHUB_REPOSITORY/security-advisories?state=published&per_page=100"
           fmt='.[] | "## \(.ghsa_id): \(.summary)\n\n\(.description)\n"'
           gh api --paginate "$url" --jq "$fmt" > .pr-review-published-advisories.md 2>/dev/null \
@@ -195,7 +196,7 @@ jobs:
         continue-on-error: true
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
-          version: latest
+          version: 0.13.9 # exact, as the job holds secrets
           enable-cache: false
 
       # So the reviewer can check a claim about a library against the version the PR locks: it
