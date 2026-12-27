@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import http.server
 import json
+import sys
 import threading
 import time
 import urllib.parse
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 import pytest
 
@@ -173,6 +176,16 @@ def _make_handler(state: _MockWorkerState) -> type[http.server.BaseHTTPRequestHa
                 self.send_header("Content-Length", "9" * 5000)
                 self.end_headers()
                 self.wfile.write(b"{}")
+                return
+            if state.mode == "leading_zero_content_length":
+                payload = json.dumps(
+                    {"results": [{"id": 12, "project": "proj-a", "title": "Match A"}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", ("0" * 21) + str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
                 return
 
             if path == "/api/health":
@@ -592,7 +605,23 @@ def test_redirect_proxy_oversized_truncated_and_offline_degradation(
     assert deep_search.error is not None and "Invalid JSON" in deep_search.error
 
     state.mode = "huge_int_json"
-    huge_search = default_limit_client.search("test")
+    prev_digits = (
+        sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+    )
+    if prev_digits is not None and hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(4300)
+        patch_ctx: Any = nullcontext()
+    else:
+        patch_ctx = mock.patch(
+            "claude_code_log.claude_mem.json.loads",
+            side_effect=ValueError("Exceeds the limit (4300 digits)"),
+        )
+    try:
+        with patch_ctx:
+            huge_search = default_limit_client.search("test")
+    finally:
+        if prev_digits is not None and hasattr(sys, "set_int_max_str_digits"):
+            sys.set_int_max_str_digits(prev_digits)
     assert huge_search.ok is False and huge_search.offline is False
     assert huge_search.items == []
     assert huge_search.error is not None and "Invalid JSON" in huge_search.error
@@ -605,6 +634,11 @@ def test_redirect_proxy_oversized_truncated_and_offline_degradation(
         huge_cl_search.error is not None
         and "Invalid Content-Length header" in huge_cl_search.error
     )
+
+    state.mode = "leading_zero_content_length"
+    lz_search = default_limit_client.search("test")
+    assert lz_search.ok is True and lz_search.offline is False
+    assert len(lz_search.items) == 1 and lz_search.items[0]["id"] == 12
 
     # Unreachable loopback port degrades cleanly offline
     offline_client = ClaudeMemClient(

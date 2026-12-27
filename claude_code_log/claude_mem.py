@@ -642,11 +642,16 @@ class ClaudeMemClient:
                     for raw_cl in raw_cl_values:
                         for part in raw_cl.split(","):
                             part_stripped = part.strip()
-                            if (
-                                not part_stripped
-                                or not part_stripped.isdigit()
-                                or len(part_stripped) > 20
-                            ):
+                            if not part_stripped or not part_stripped.isdigit():
+                                return _HttpResponse(
+                                    ok=False,
+                                    offline=False,
+                                    status_code=status_code,
+                                    payload=None,
+                                    error=f"Invalid Content-Length header: {raw_cl!r}",
+                                )
+                            normalized_cl = part_stripped.lstrip("0") or "0"
+                            if len(normalized_cl) > 20:
                                 return _HttpResponse(
                                     ok=False,
                                     offline=False,
@@ -655,7 +660,7 @@ class ClaudeMemClient:
                                     error=f"Invalid Content-Length header: {raw_cl!r}",
                                 )
                             try:
-                                parsed_lengths.add(int(part_stripped))
+                                parsed_lengths.add(int(normalized_cl))
                             except ValueError:
                                 return _HttpResponse(
                                     ok=False,
