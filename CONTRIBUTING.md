@@ -252,6 +252,58 @@ the PR comment. The browser suite is the longest step, so running it
 beside the matrix instead of after it on every cell is what keeps a CI
 run short (issue #359).
 
+### Claude PR review
+
+[`claude-pr-review.yml`](.github/workflows/claude-pr-review.yml) posts an
+advisory Claude review on each pull request whose branch is in this
+repository: when it is opened or marked ready, and on every push, when it
+covers only what is new. It isn't a required check. Drafts, bot PRs and
+titles containing `[skip-review]` or `[WIP]` are skipped.
+
+The prompt is [`.claude/commands/pr-review.md`](https://github.com/daaain/claude-code-log/blob/main/.claude/commands/pr-review.md),
+read from the base branch. The same file is the `/pr-review` command in
+Claude Code. A PR from a fork gets no secrets, so CI skips it, and a
+maintainer reviews it locally:
+
+```bash
+/pr-review 123 --no-post   # print the review
+/pr-review 123 --post      # post it on the PR
+```
+
+That reads the PR's files from git and never checks its branch out, so a
+stranger's settings, hooks and code stay off your machine.
+
+A security flaw the review finds that is already on `main` is never posted.
+[`report-private-findings.sh`](.github/scripts/report-private-findings.sh)
+files it as a private vulnerability report instead (see
+[SECURITY.md](https://github.com/daaain/claude-code-log/blob/main/SECURITY.md)).
+
+The reviewer has no web access, so that nothing it reads can talk it into
+sending a private finding out. To check a claim about a library it reads the
+source instead: the workflow unpacks the locked runtime dependencies into the
+checkout, as wheels, without running any of the PR's code.
+
+The workflow needs, in Settings → Secrets and variables → Actions:
+
+- secret `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`
+- variable `ADVISORY_APP_CLIENT_ID` and secret `ADVISORY_APP_PRIVATE_KEY`, of a
+  GitHub App whose only permission is "Repository security advisories: Read and
+  write", installed on this repository alone
+
+It also needs private vulnerability reporting turned on, in Settings → Advanced
+Security.
+
+[This link](https://github.com/settings/apps/new?name=claude-code-log-advisories&description=Files%20the%20Claude%20PR%20review%27s%20private%20findings&url=https%3A%2F%2Fgithub.com%2Fdaaain%2Fclaude-code-log&public=false&webhook_active=false&repository_advisories=write)
+fills in the form for that app. Then generate a private key, install the app on
+this repository, and set both (deleting the key file afterwards):
+
+```bash
+gh variable set ADVISORY_APP_CLIENT_ID --body "<client id>"
+gh secret set ADVISORY_APP_PRIVATE_KEY < key.pem
+```
+
+`test/test_claude_pr_review.py` runs the workflow's steps against a fake `gh`.
+
 ### Testing Resources
 
 - See [test/README.md](test/README.md) for comprehensive testing documentation
