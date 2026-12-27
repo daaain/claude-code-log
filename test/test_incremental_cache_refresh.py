@@ -694,6 +694,29 @@ class TestIncrementalDeclines:
 
         _run_scenario(tmp_path, monkeypatch, mutate, expect_incremental=False)
 
+    def test_missing_row_for_a_session_another_file_couples_in_declines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The same pre-009 shape, but the row-less session's file is not
+        # the one that changed: a new session resuming from it pulls it
+        # into the closure, and its prior entries are in a file this
+        # refresh never rewrote.
+        def mutate(p: Path) -> None:
+            cm = CacheManager(p, get_library_version())
+            with cm._get_connection() as conn:  # pyright: ignore[reportPrivateUsage]
+                conn.execute("DELETE FROM sessions WHERE session_id = 'sess-a'")
+                conn.commit()
+            _write_jsonl(
+                p / "sess-r.jsonl",
+                [
+                    _entry(
+                        "user", "sess-r", "r1", "a3", "2025-07-06T09:00:00.000Z", "Back"
+                    ),
+                ],
+            )
+
+        _run_scenario(tmp_path, monkeypatch, mutate, expect_incremental=False)
+
 
 class TestIncrementalStability:
     def test_second_run_is_fresh(
@@ -742,3 +765,77 @@ class TestIncrementalStability:
         monkeypatch.setattr(converter, "load_directory_transcripts", _fail)
         _convert(project)
         assert (project / "session-sess-d.html").exists()
+
+
+class TestIncrementalCost:
+    def test_file_states_are_built_once_per_file_not_per_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reading a file's identity state builds one ``CachedFileState``
+        per file. It is a Pydantic model whose eight mutable defaults are
+        deep-copied on construction, and building one per *row* (a
+        ``setdefault`` default is evaluated even when the key exists) was
+        most of a watch tick on a session of 12k entries."""
+        from claude_code_log import cache
+
+        project = _base_project(tmp_path / "p")
+        _convert(project)
+        built: list[None] = []
+
+        class Counting(cache.CachedFileState):
+            def __init__(self, **data: Any) -> None:
+                built.append(None)
+                super().__init__(**data)
+
+        monkeypatch.setattr(cache, "CachedFileState", Counting)
+        manager = CacheManager(project, get_library_version())
+        states = manager.get_file_states(["sess-a.jsonl", "sess-b.jsonl"])
+
+        assert len(states["sess-b.jsonl"].row_fingerprints) == 5
+        assert len(built) == 2
+
+    def test_the_file_map_can_be_read_for_named_sessions(self, tmp_path: Path) -> None:
+        project = _base_project(tmp_path / "p")
+        _convert(project)
+        manager = CacheManager(project, get_library_version())
+        whole = manager.get_session_file_map()
+
+        assert manager.get_session_file_map(["sess-b", "sess-a", "absent"]) == {
+            "sess-a": whole["sess-a"],
+            "sess-b": whole["sess-b"],
+        }
+        assert manager.get_session_file_map([]) == {}
+
+    def test_a_silent_conversion_does_not_scan_sub_agent_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The sub-agent scan only names parents an orphan warning should
+        not be raised for, and a silent conversion raises none: reading
+        every sub-agent file for it was a fifth of a watch tick on a
+        session with many sub-agents."""
+        scans: list[bool] = []
+        real = converter._scan_sidechain_uuids  # pyright: ignore[reportPrivateUsage]
+
+        def spy(*args: Any, **kwargs: Any) -> set[str]:
+            scans.append(True)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(converter, "_scan_sidechain_uuids", spy)
+        project = _base_project(tmp_path / "p")
+        _convert(project)  # the full load
+        _write_jsonl(
+            project / "sess-d.jsonl",
+            _make_session("sess-d", "2025-07-04T10:00:00.000Z", 5),
+        )
+        results = _spy_incremental(monkeypatch)
+        _convert(project)  # the refresh's closure load and the scoped render
+
+        assert results == [True]
+        assert scans == []
+
+        _write_jsonl(
+            project / "sess-e.jsonl",
+            _make_session("sess-e", "2025-07-05T10:00:00.000Z", 5),
+        )
+        convert_jsonl_to("html", project, silent=False, page_size=PAGE_SIZE)
+        assert scans, "a conversion that warns still names sub-agent parents"

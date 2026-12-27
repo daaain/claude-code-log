@@ -1339,7 +1339,9 @@ regardless of cores or RAM — a 16-core Mac measured the whole fan-out on
 `SC_AVPHYS_PAGES`: `_darwin_available_bytes` shells out to `vm_stat`
 (present on every macOS, no dependency) and counts free + inactive +
 speculative + purgeable pages, since excluding the cheaply reclaimable
-ones reports a busy Mac as having almost nothing free. Windows has no
+ones reports a busy Mac as having almost nothing free. A reading stands
+for two seconds (`VM_STAT_REUSE_SECONDS`): a watch tick asks up to three
+times within one, and each ask forked a process. Windows has no
 `/proc` and no `os.sysconf` at all: `_windows_available_bytes` reads
 `ullAvailPhys` from `GlobalMemoryStatusEx` via `ctypes`. Every probe
 returns None rather than raising, so an unreadable platform stays
@@ -2126,14 +2128,19 @@ reason it is a parameter rather than a memo:
   agent grows its file while the trunk sits still — a trunk-only stamp
   kept a `watch` / `serve --watch` store serving that block one tick
   behind until the trunk next changed (minimal-theme.md § 8).
-- **Handouts are deep copies**, because the pipeline mutates entries in
-  place: `_integrate_agent_entries` appends `#agent-{id}` to `sessionId`
-  and is *not* idempotent, and dedup re-parents around dropped copies.
-  Today each consumer gets freshly deserialised objects; serving the same
-  objects twice would render `…#agent-X#agent-X`. The copy stays cheap
-  because the bulk of an entry is immutable strings, which `deepcopy`
-  shares rather than copies — 2.0ms and 0.83MB for the 207-entry, 39.7MB
-  session, against 123ms to rebuild it from the cache.
+- **Handouts are shallow copies**, because the pipeline reassigns
+  entries' fields in place: `_integrate_agent_entries` appends
+  `#agent-{id}` to `sessionId` and is *not* idempotent, and dedup
+  re-parents around dropped copies. Serving the same objects twice would
+  render `…#agent-X#agent-X`, so each handout is a new list of new entry
+  objects (`copy.copy`) holding the stored entries' own values. That
+  makes a contract of it: a consumer may reassign an entry's fields, but
+  never change a value it holds in place (a content list, a tool result's
+  dict). `TestHandoutContract` holds every held list against its stored
+  state across watch ticks over the sub-agent, teammate, async-agent and
+  workflow fixtures. Plugins are outside the contract: a message can hold
+  its entry's own values, so `apply_transformers` gives them a deep copy. Handouts were deep copies until deep-copying 22k
+  entries measured 243 ms a handout, three a tick, against 34 ms shallow.
 
 Held to byte-identity with the store disabled, over repeated appends on a
 fixture whose 170 sidechain entries exercise the mutation above

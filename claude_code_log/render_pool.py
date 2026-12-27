@@ -60,6 +60,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
@@ -271,25 +272,40 @@ def _parse_vm_stat(output: str) -> Optional[int]:
     return pages * page_size
 
 
+# How long a `vm_stat` reading stands for the next ask. A watch tick asks
+# up to three times within a second (the fan-out's cap, then the entry
+# store's valve for each file it holds), and each ask forked a process;
+# free memory does not move on that scale.
+VM_STAT_REUSE_SECONDS = 2.0
+_vm_stat_reading: Optional[tuple[float, Optional[int]]] = None
+
+
 def _darwin_available_bytes() -> Optional[int]:
     """Reclaimable memory on macOS, or None off-macOS / on any failure.
 
     macOS has no ``MemAvailable`` and no ``SC_AVPHYS_PAGES``, so this shells
     out to ``vm_stat`` (present on every macOS, no dependency needed). Any
     failure returns None and the caller falls back to its conservative
-    unknown-memory behaviour.
+    unknown-memory behaviour. A reading is reused for
+    ``VM_STAT_REUSE_SECONDS``.
     """
+    global _vm_stat_reading
     if sys.platform != "darwin":
         return None
+    now = time.monotonic()
+    if _vm_stat_reading is not None and now - _vm_stat_reading[0] < (
+        VM_STAT_REUSE_SECONDS
+    ):
+        return _vm_stat_reading[1]
     try:
         completed = subprocess.run(
             ["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=5
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if completed.returncode != 0:
-        return None
-    return _parse_vm_stat(completed.stdout)
+    reading = _parse_vm_stat(completed.stdout) if completed.returncode == 0 else None
+    _vm_stat_reading = (now, reading)
+    return reading
 
 
 def _windows_available_bytes() -> Optional[int]:

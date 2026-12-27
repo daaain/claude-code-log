@@ -593,6 +593,15 @@ runtime; both surface as `WARNING` logs and pass-through:
    reason. The inherited `items` field stays empty if your class
    carries the parsed data in dedicated fields.
 
+`transform()` gets a **deep copy** of the message, made when the first
+transformer applies and passed on from there (its `meta` is shared, not
+copied). So editing the content in place changes the rendered message
+and nothing else: not the transcript entry it was built from, which a
+`watch` keeps between ticks and writes back to the cache
+([application_model.md § 2.16](application_model.md)). A message whose
+data is nested too deep to copy (hundreds of levels) skips the
+transformers, with a warning, and renders as it would without plugins.
+
 `transform()` returning `None` means "not my case"; the dispatcher
 moves to the next matching transformer. This is the right return
 value for a "specific tool name" filter pattern (see

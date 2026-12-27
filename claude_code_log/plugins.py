@@ -23,6 +23,7 @@ that the built-in chain has already classified (typically as
 
 from __future__ import annotations
 
+import copy
 import logging
 from importlib.metadata import EntryPoint, entry_points
 from typing import (
@@ -279,6 +280,13 @@ def apply_transformers(
     candidate's class (subclass check). First non-None return wins;
     candidate passes through unchanged if no transformer matches.
 
+    Transformers get a deep copy of the candidate, made when the first one
+    applies, and that copy goes on from there. The candidate can hold the
+    transcript entry's own values, which ``watch`` keeps between ticks and
+    writes back to the cache (``entry_store.py``): an edit in place shows
+    in the rendered message and stops there. A message nested too deep
+    to copy skips the transformers and renders as it is.
+
     Two defensive surfaces protect downstream code from misbehaving plugins:
 
     1. **Exception capture.** Transformer exceptions are caught and
@@ -293,9 +301,23 @@ def apply_transformers(
        next transformer. This enforces the contract documented on the
        :class:`MessageTransformer` Protocol.
     """
+    copied = False
     for transformer in load_transformers():
         if not isinstance(candidate, transformer.applies_to):
             continue
+        if not copied:
+            # The meta is the message's own, built for it: shared, not copied.
+            memo = {id(candidate.meta): candidate.meta}
+            try:
+                candidate = copy.deepcopy(candidate, memo)
+            except RecursionError:
+                logger.warning(
+                    "message %s: %s nested too deep to copy; skipping plugins",
+                    candidate.meta.uuid,
+                    type(candidate).__name__,
+                )
+                return candidate
+            copied = True
         try:
             replacement = transformer.transform(candidate, meta)
         except Exception as e:  # noqa: BLE001
