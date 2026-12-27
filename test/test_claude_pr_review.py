@@ -822,6 +822,20 @@ class TestWhatClaudeMayDo:
                 ref = step["uses"].split("@")[1]
                 assert len(ref) == 40 and int(ref, 16)
 
+    # With it on, the action prints private findings to the public log.
+    def test_nothing_runs_with_debug_logging(
+        self, runner: _Runner, tmp_path: Path
+    ) -> None:
+        name, step = next(iter(_steps().items()))
+        assert step["if"] == "runner.debug == '1'"
+        assert runner.step(name, tmp_path).returncode == 1
+        for (
+            later
+        ) in _steps().values():  # one that runs after a failure needs Claude's output
+            condition = str(later.get("if", ""))
+            if "cancelled()" in condition or "always()" in condition:
+                assert re.search(r"steps\.(review|advisory-token)\.outputs", condition)
+
     def test_the_uv_that_runs_beside_the_secrets_is_pinned(self) -> None:
         version = _steps()["Install uv"]["with"]["version"]
         assert re.fullmatch(r"\d+\.\d+\.\d+", version)

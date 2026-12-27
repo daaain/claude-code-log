@@ -70,6 +70,14 @@ jobs:
         "mcp__github_inline_comment__create_inline_comment"]
 
     steps:
+      # The action prints everything Claude returns, private findings included, when debug logging
+      # is on, and the log is public.
+      - name: Refuse to run with debug logging
+        if: runner.debug == '1'
+        run: |
+          echo "::error::debug logging would print private findings: re-run without it"
+          exit 1
+
       # Depth 2: the merge commit plus its first parent, the base branch's tip.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

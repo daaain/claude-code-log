@@ -60,7 +60,9 @@ while read -r finding; do
   if grep -qF -- "$marker" "$known"; then
     continue
   fi
-  # Not added to the known ones: two flaws of one type in one function share a fingerprint.
+  # Not added to the known ones: two flaws of one type in one function share a fingerprint. That
+  # holds within a run only. A later one skips both once either is filed, as Claude words a finding
+  # differently each time, so nothing else in it could tell them apart.
   jq -c '.body' <<<"$report" |
     gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - >/dev/null ||
     failed=1
