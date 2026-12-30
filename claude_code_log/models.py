@@ -251,7 +251,7 @@ class BaseTranscriptEntry(BaseModel):
     userType: str
     cwd: str
     sessionId: str
-    version: str
+    version: str = ""  # Remote Control entries can omit the CLI version.
     uuid: str
     timestamp: str
     isMeta: Optional[bool] = None
@@ -454,7 +454,6 @@ class AttachmentTranscriptEntry(BaseTranscriptEntry):
     # only consulted for ``MessageMeta`` plumbing.
     userType: str = "external"  # pyright: ignore[reportIncompatibleVariableOverride]
     cwd: str = ""  # pyright: ignore[reportIncompatibleVariableOverride]
-    version: str = ""  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 TranscriptEntry = Union[
