@@ -22,6 +22,7 @@ import pytest
 import claude_code_log.server as server_module
 from claude_code_log.api import SearchApi
 from claude_code_log.server import REVISION_HEADER, ArchiveServer
+from claude_code_log.utils import atomic_write_text
 
 
 @pytest.fixture
@@ -460,6 +461,46 @@ def test_client_disconnect_does_not_kill_the_server(
 
 
 SESSION_URL_PATH = "/-Users-someone-project/session-abc123.html"
+
+
+@pytest.mark.parametrize(
+    "path, limit", [(SESSION_URL_PATH, 1024), ("/recent-data.js", 1)]
+)
+def test_a_page_can_be_replaced_mid_transfer(
+    server: ArchiveServer,
+    archive: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    limit: int,
+) -> None:
+    """A slow GET must finish the old page without blocking the next write."""
+    page = archive / path.lstrip("/")
+    url = f"{server.url}{path}"
+    original = b"old page"
+    page.write_bytes(original)
+    copy = http.server.SimpleHTTPRequestHandler.copyfile
+
+    def replace_after_first_byte(handler: Any, source: Any, output: Any) -> None:
+        # Hold the transfer open through the writer's entire retry budget,
+        # independently of socket buffer sizes or how fast the machine is.
+        output.write(source.read(1))
+        atomic_write_text(page, "new page")
+        copy(handler, source, output)
+
+    with monkeypatch.context() as patch:
+        # Exercise both in-memory and spilled snapshots on every platform.
+        patch.setattr(server_module, "_SNAPSHOT_MEMORY_LIMIT", limit)
+        patch.setattr(
+            http.server.SimpleHTTPRequestHandler, "copyfile", replace_after_first_byte
+        )
+        status, body, before = _get(url)
+    assert status == 200
+    assert body == original
+
+    status, body, after = _get(url)
+    assert status == 200
+    assert body == b"new page"
+    assert after[REVISION_HEADER] != before[REVISION_HEADER]
 
 
 def _open_failing(
