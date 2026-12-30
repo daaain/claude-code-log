@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from claude_code_log.converter import process_projects_hierarchy
+from test.conftest import remove_generated_output
 
 _REAL_PROJECTS_DIR = Path(__file__).parent / "test_data" / "real_projects"
 
@@ -588,6 +589,7 @@ class TestCombinedFlag:
         # generated cache.db / images.
         src_copy = tmp_path / "real_projects_copy"
         shutil.copytree(_REAL_PROJECTS_DIR, src_copy)
+        remove_generated_output(src_copy)
 
         out = tmp_path / "out-no-agents"
         runner = CliRunner()
