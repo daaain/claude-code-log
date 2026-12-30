@@ -53,6 +53,12 @@
     const PHONE_PAD = 20; // px: the body's side padding on a phone (2 × 10px)
     const STRIP = 34; // px: a collapsed column
     const ROW0 = 2; // grid row of the first card (row 1: column heads)
+    // Past this many rows to place, a relayout writes them with the grid
+    // off (relayout, `regroup`). Near where the two cost the same in
+    // WebKit on a 2,465-card page: 100 rows written in place took 60 ms
+    // more than one, 500 rows 720 ms more; the regroup's full restyle,
+    // about 280 ms.
+    const BULK_ROWS = 256;
     const MAX_SLOTS = 6; // rail slots beside the main line
     const RADIUS = 8; // fork/merge connector corner
     const STUB = 12; // a folded fork's stub below its row
@@ -386,10 +392,16 @@
         });
         return out;
     }
+    // "Running" needs a page that is kept current: served, or followed
+    // from disk (live_update.js). A static page cannot tell an agent still
+    // at work from one that ended without a result.
+    function liveNow() {
+        return !!(window.claudeLogLiveUpdate && window.claudeLogLiveUpdate.active);
+    }
     // Running lanes: lane id -> how long it has been quiet (ms).
     function runningLanes(newest, activity) {
         const out = new Map();
-        if (!window.claudeLogLiveUpdate) return out;
+        if (!liveNow()) return out;
         const now = Date.now();
         newest.forEach(function (ts, id) {
             if (now - ts > RUNNING_MAX_QUIET_MS) return;
@@ -1447,11 +1459,42 @@
                 });
             });
         }
+        // A pair with one half hidden by the filter or a search: the shown
+        // half is a row of its own (layout.css) — a first half's gutter no
+        // longer hangs into the next row, a last half gets its own gutter
+        // and dot, and a Thinking + Assistant pair's token figures stay on
+        // whichever half shows. Set here rather than read by a sibling
+        // `:has()`, which restyled the previous node's subtree on every
+        // filter and search change.
+        model.seqs.forEach(function (seq) {
+            for (let i = 1; i < seq.length; i++) {
+                const first = seq[i - 1];
+                const last = seq[i];
+                if (first.hidden === last.hidden || first.kind !== 'card' || last.kind !== 'card') continue;
+                if (!first.el.classList.contains('pair_first') || !last.el.classList.contains('pair_last')) continue;
+                if (last.el.parentElement !== first.el.parentElement.nextElementSibling) continue;
+                want(first.hidden ? last.el : first.el, 'dag-alone');
+            }
+        });
 
         // The one layout read before the writes (setView's width).
         const view = tracks.length ? document.documentElement.clientWidth : 0;
         if (observer) observer.disconnect();
-        if (!stage.classList.contains('dag-on')) stage.classList.add('dag-on');
+        // WebKit restyles each grid item whose inline placement changes on
+        // its own once the page has been laid out, at a cost that grows
+        // with the square of their number: after a swap, the rail's first
+        // measurement of a 2,465-card session took 14-17 s in Safari 27
+        // (0.06 s in Chromium), and 1,400 cards of the sample project took
+        // 49 s. Written with the grid off, the same writes cost one full
+        // restyle when it comes back. A few rows (a patch's new cards) are
+        // cheaper written in place.
+        let moved = 0;
+        sequence.forEach(function (item) {
+            if (rowWritten.get(item.el) !== String(item.row + ROW0)) moved++;
+        });
+        const regroup = moved > BULK_ROWS;
+        if (regroup) stage.classList.remove('dag-on');
+        else if (!stage.classList.contains('dag-on')) stage.classList.add('dag-on');
         const slotsValue = String(rail.slots);
         if (stage.style.getPropertyValue('--dag-slots') !== slotsValue)
             stage.style.setProperty('--dag-slots', slotsValue);
@@ -1516,6 +1559,7 @@
             else item.el.style.removeProperty('--dag-tag');
             tagWritten.set(item.el, value);
         });
+        if (regroup) stage.classList.add('dag-on');
         const transcript = document.getElementById('transcript');
         if (transcript) syncChrome(transcript, tracks, colours, packed.rows, running);
         model.spawnCards.forEach(function (item) {
@@ -2163,12 +2207,6 @@
         if (stage.classList.contains('dag-panes')) schedule();
         else scheduleDraw();
     });
-    // A card a live update adds fades in from a few px below
-    // (`live-new-in`, a transform): the rail measured it mid-way, and
-    // a transform resizes nothing, so redraw once it has landed.
-    document.addEventListener('animationend', function (event) {
-        if (event.animationName === 'live-new-in') scheduleDraw();
-    });
     if (phone) {
         const onPhone = function () {
             if (stage.classList.contains('dag-cols')) schedule();
@@ -2261,8 +2299,19 @@
     // While a lane runs, its "quiet …" label is brought up to date
     // (and a session silent for RUNNING_MAX_QUIET_MS stops showing
     // one), with or without an update.
+    // Following a page from disk makes it live, and stopping ends that
+    // (live_update.js): what shows as running changes at once, not at the
+    // next recheck.
+    document.addEventListener('claudelog:live', function () {
+        if (!started || !layout) return;
+        if (document.hidden) {
+            hiddenDirty = true;
+            return;
+        }
+        relayout();
+    });
     setInterval(function () {
-        if (!started || !layout || document.hidden || !window.claudeLogLiveUpdate) return;
+        if (!started || !layout || document.hidden || !liveNow()) return;
         const next = runningLanes(layout.newest, layout.activity);
         if (next.size || !sameSet(next, layout.running)) relayout();
     }, RUNNING_RECHECK_MS);

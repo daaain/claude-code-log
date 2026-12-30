@@ -17,9 +17,11 @@ import click
 from git import Repo, InvalidGitRepositoryError
 
 from .watch import (
+    DEFAULT_INDEX_INTERVAL,
     DEFAULT_MAX_LATENCY,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_QUIET_PERIOD,
+    ScopedArchiveTicks,
 )
 from .converter import (
     RegenerationReport,
@@ -33,6 +35,7 @@ from .converter import (
     get_file_extension,
     get_index_filename,
     process_projects_hierarchy,
+    sweep_project_images,
 )
 from .cache import (
     CacheManager,
@@ -47,10 +50,10 @@ from .cache import (
 from .migrations.runner import (
     SQLiteTooOldError,
     apply_write_pragmas,
-    cache_busy_timeout,
     check_sqlite_version,
 )
 from .models import RenderingDepth
+from .transcript_ids import session_file_name
 from .render_pool import resolve_render_jobs
 from .search import (
     ENV_INDEX_FIELDS,
@@ -59,6 +62,7 @@ from .search import (
 )
 from .utils import (
     DEFAULT_THEME,
+    SHOW_TEMP_PROJECTS_ENV_VAR,
     THEME_CHOICES,
     THEME_ENV_VAR,
     normalize_theme,
@@ -83,6 +87,44 @@ def _theme_option(func: Any) -> Any:
         type=click.Choice(THEME_CHOICES, case_sensitive=False),
         default=None,
         help=THEME_HELP,
+    )(func)
+
+
+# `--show-temp-projects` is shared by `convert`, `serve` and `watch`, like
+# `--theme`: whichever runs the pass decides how the index and the recent
+# page treat projects worked on only from temp dirs.
+def _show_temp_projects_option(func: Any) -> Any:
+    return click.option(
+        "--show-temp-projects",
+        is_flag=True,
+        default=False,
+        envvar=SHOW_TEMP_PROJECTS_ENV_VAR,
+        help=(
+            "List projects worked on only from temporary directories (/tmp, "
+            "/var/folders, …: test suites, scratchpad agents, scripted runs) "
+            "with the rest. By default the index folds them into one "
+            "'Temporary directories' group at the end and the recent "
+            "sessions page leaves their sessions out. They are converted "
+            f"either way. Also ${SHOW_TEMP_PROJECTS_ENV_VAR}=1."
+        ),
+    )(func)
+
+
+# `--index-interval` is shared by `watch` and `serve`: both watch a whole
+# archive (`watch --all-projects`, `serve --watch`) the same way.
+def _index_interval_option(func: Any) -> Any:
+    return click.option(
+        "--index-interval",
+        type=float,
+        default=DEFAULT_INDEX_INTERVAL,
+        show_default=True,
+        help=(
+            "Watching a whole archive, convert only the projects that "
+            "changed, and refresh the index and search pages at most this "
+            "often (seconds) while sessions change; a new or deleted "
+            "session refreshes them at once, and the recent sessions page "
+            "follows every change. 0 refreshes them on every change."
+        ),
     )(func)
 
 
@@ -207,6 +249,11 @@ def _render_provider_input_file(
     session_key = messages[0].sessionId or input_path.stem
     title = f"{provider_name.title()}: {session_key}"
 
+    # A stdout stream renders into a discarded temp dir: inline its images.
+    stream_images = image_export_mode or (
+        "embedded" if _is_stdout_target(output) else None
+    )
+
     def render(destination: Path) -> Path:
         return render_normalized_session_file(
             messages,
@@ -214,7 +261,7 @@ def _render_provider_input_file(
             destination,
             output_format,
             title,
-            image_export_mode,
+            stream_images,
             depth,
             compact,
             no_timestamps,
@@ -229,7 +276,7 @@ def _render_provider_input_file(
             lambda tmpdir: render(tmpdir / f"session.{extension}"),
         )
         return
-    filename = f"session-{session_key}.{extension}"
+    filename = session_file_name(session_key, f".{extension}")
     if output is None:
         destination = Path.cwd() / filename
     elif output_path_is_file(output):
@@ -292,6 +339,7 @@ def _run_provider_wholesale(
     expand_paths: bool,
     filter_path: "Optional[str]",
     theme: str = DEFAULT_THEME,
+    show_temp_projects: bool = False,
 ) -> None:
     """Render a whole provider sessions tree into a project hierarchy.
 
@@ -335,6 +383,7 @@ def _run_provider_wholesale(
         expand_paths=expand_paths,
         filter_path=filter_path,
         silent=False,
+        show_temp_projects=show_temp_projects,
     )
     if open_browser:
         click.launch(str(index_path))
@@ -701,14 +750,33 @@ def _clear_caches(input_path: Path, all_projects: bool) -> None:
             # Clear cache for all project directories
             click.echo("Clearing caches for all projects...")
 
-            # Delete the SQLite cache database (respects CLAUDE_CODE_LOG_CACHE_PATH env var)
+            # Delete the SQLite cache database (respects CLAUDE_CODE_LOG_CACHE_PATH
+            # env var) with its WAL sidecars: a -wal left beside the database
+            # the next run creates is a mismatched log. Under the pass lock,
+            # so a running `watch --all-projects` or `serve --watch` pass is
+            # never left writing to a file deleted from under it; between its
+            # passes it holds no connection, and its next pass migrates the
+            # new file (`cache.ensure_cache_schema`).
+            from . import cache as cache_module
+            from .pass_lock import pass_lock
+
             cache_db = get_cache_db_path(input_path)
-            if cache_db.exists():
-                try:
-                    cache_db.unlink()
-                    click.echo(f"  Deleted SQLite cache database: {cache_db}")
-                except Exception as e:
-                    click.echo(f"  Warning: Failed to delete cache database: {e}")
+            # The sidecars alone too: a delete that left one behind (still
+            # held open, on Windows) is finished on the next clear.
+            leftovers = [
+                cache_db.with_name(cache_db.name + suffix)
+                for suffix in ("", "-wal", "-shm")
+            ]
+            if any(path.exists() for path in leftovers):
+                with pass_lock(cache_db, announce=click.echo):
+                    if cache_module.discard_database_files(cache_db):
+                        click.echo(f"  Deleted SQLite cache database: {cache_db}")
+                    else:
+                        click.echo(
+                            "  Warning: Failed to delete cache database: "
+                            "a file is still in use"
+                        )
+                    cache_module.forget_cache_schema(cache_db)
 
             # Also clean up old JSON cache directories (migration cleanup)
             project_dirs = [
@@ -752,26 +820,55 @@ def _clear_caches(input_path: Path, all_projects: bool) -> None:
         click.echo(f"Warning: Failed to clear cache: {e}")
 
 
-def _list_generated_outputs(directory: Path, file_ext: str) -> list[Path]:
+def _list_generated_outputs(
+    directory: Path, file_ext: str, *, strict: bool = False
+) -> list[Path]:
     """Return only files this tool generates, not every file with the extension.
 
     Safe for JSON in particular, where the project directory may contain
-    unrelated user `.json` files that must not be deleted.
+    unrelated user `.json` files that must not be deleted. ``strict``
+    applies the same naming rule to every format: for a directory
+    ``--output``, which may be a vault of the user's own pages.
     """
-    if file_ext == "json":
+    if file_ext == "json" or strict:
         return [
-            *directory.glob("combined_transcripts*.json"),
-            *directory.glob("session-*.json"),
+            *directory.glob(f"combined_transcripts*.{file_ext}"),
+            *directory.glob(f"session-*.{file_ext}"),
         ]
     return list(directory.glob(f"*.{file_ext}"))
 
 
+def _clear_unreferenced_images(directory: Path, file_ext: str) -> int:
+    """After a format's pages are cleared from ``directory``, remove the
+    exported images that no page left there shows (pages of another
+    format keep theirs)."""
+    if file_ext not in ("html", "md"):
+        return 0
+    from .image_export import prune_unreferenced_images
+
+    return prune_unreferenced_images(directory, grace_seconds=0) or 0
+
+
 def _clear_output_files(
-    input_path: Path, all_projects: bool, output_format: str
+    input_path: Path,
+    all_projects: bool,
+    output_format: str,
+    *,
+    output_dir: Optional[Path] = None,
 ) -> None:
-    """Clear generated output files (HTML/Markdown/JSON) for the specified path."""
+    """Clear generated output files (HTML/Markdown/JSON) for the specified path,
+    and the exported images only they showed. ``output_dir`` is a directory
+    ``--output`` for one project or file: its pages are cleared there."""
     file_ext = get_file_extension(output_format)
     ext_upper = file_ext.upper()
+    if output_dir is not None and not all_projects:
+        if input_path.is_file():
+            input_path = output_dir / input_path.name
+        elif output_dir.is_dir():
+            input_path = output_dir
+        else:
+            click.echo(f"No {ext_upper} files found to remove")
+            return
     try:
         if all_projects:
             # Clear output files for all project directories
@@ -790,10 +887,15 @@ def _clear_output_files(
                     for output_file in output_files:
                         output_file.unlink()
                         total_removed += 1
+                    images_removed = _clear_unreferenced_images(project_dir, file_ext)
 
                     if output_files:
                         click.echo(
                             f"  Removed {len(output_files)} {ext_upper} files from {project_dir.name}"
+                        )
+                    if images_removed:
+                        click.echo(
+                            f"  Removed {images_removed} images from {project_dir.name}"
                         )
                 except Exception as e:
                     click.echo(
@@ -817,14 +919,19 @@ def _clear_output_files(
         elif input_path.is_dir():
             # Clear output files for single directory
             click.echo(f"Clearing {ext_upper} files for {input_path}...")
-            output_files = _list_generated_outputs(input_path, file_ext)
+            output_files = _list_generated_outputs(
+                input_path, file_ext, strict=output_dir is not None
+            )
             for output_file in output_files:
                 output_file.unlink()
+            images_removed = _clear_unreferenced_images(input_path, file_ext)
 
             if output_files:
                 click.echo(f"Removed {len(output_files)} {ext_upper} files")
             else:
                 click.echo(f"No {ext_upper} files found to remove")
+            if images_removed:
+                click.echo(f"Removed {images_removed} images")
         else:
             # Single file - remove corresponding output file
             output_file = input_path.with_suffix(f".{file_ext}")
@@ -969,10 +1076,11 @@ def main() -> None:
         "Output destination. Use '-' (or /dev/stdout) to stream the "
         "rendered document to stdout (status goes to stderr) for piping. "
         "With a recognised file suffix (.html/.md/.markdown/.json) treated "
-        "as a single output file; otherwise treated as a directory root "
-        "(and now also honoured for --all-projects, where outputs land at "
-        "<output>/<project>/...). Pair with --expand-paths to project "
-        "back to the real on-disk tree."
+        "as a single output file (for a project directory, its combined "
+        "page; the session pages stay beside the transcripts); otherwise "
+        "treated as a directory that every page is written under (for "
+        "--all-projects, at <output>/<project>/...). Pair with "
+        "--expand-paths to project back to the real on-disk tree."
     ),
 )
 @click.option(
@@ -1070,7 +1178,11 @@ def main() -> None:
     "--clear-html",
     "clear_output",
     is_flag=True,
-    help="Clear generated output files (HTML or Markdown based on --format) and force regeneration",
+    help=(
+        "Clear generated output files (HTML or Markdown based on --format), "
+        "and the exported images no remaining page shows, and force "
+        "regeneration"
+    ),
 )
 @click.option(
     "--tui",
@@ -1097,7 +1209,7 @@ def main() -> None:
     "--image-export-mode",
     type=click.Choice(["placeholder", "embedded", "referenced"]),
     default=None,
-    help="Image export mode: placeholder (mark position), embedded (base64), referenced (PNG files). Default: embedded for HTML, referenced for Markdown.",
+    help="Image export mode: placeholder (mark position), embedded (base64), referenced (image files in images/ beside the output; for HTML, compressed to AVIF and capped at 2000px). Default: referenced.",
 )
 @click.option(
     "--page-size",
@@ -1208,6 +1320,7 @@ def main() -> None:
     ),
 )
 @_theme_option
+@_show_temp_projects_option
 @click.option(
     "--debug",
     is_flag=True,
@@ -1246,6 +1359,7 @@ def convert(
     no_timestamps: bool,
     no_recaps: bool,
     theme: Optional[str],
+    show_temp_projects: bool,
     debug: bool,
 ) -> None:
     """Convert Claude transcript JSONL files to HTML or Markdown.
@@ -1602,6 +1716,7 @@ def convert(
                     expand_paths,
                     filter_path,
                     theme=resolved_theme,
+                    show_temp_projects=show_temp_projects,
                 )
                 return
 
@@ -1666,6 +1781,12 @@ def convert(
             messages = list(selected.load_session(matched_id))
             title = info.title or f"{provider.title()}: Session {matched_id[:8]}"
 
+            # A stdout stream renders into a discarded temp dir: inline
+            # its images.
+            stream_images = image_export_mode or (
+                "embedded" if _is_stdout_target(output) else None
+            )
+
             def render_provider(destination: Path) -> Path:
                 return render_normalized_session_file(
                     messages,
@@ -1673,7 +1794,7 @@ def convert(
                     destination,
                     output_format,
                     title,
-                    image_export_mode,
+                    stream_images,
                     depth_level,
                     compact,
                     no_timestamps,
@@ -1690,7 +1811,9 @@ def convert(
                 )
                 return
 
-            filename = f"session-{matched_id}.{get_file_extension(output_format)}"
+            filename = session_file_name(
+                matched_id, f".{get_file_extension(output_format)}"
+            )
             if output is None:
                 destination = Path.cwd() / filename
             elif _output_path_is_file(output):
@@ -1917,7 +2040,19 @@ def convert(
 
         # Handle output files clearing
         if clear_output:
-            _clear_output_files(input_path, all_projects, output_format)
+            # For one project or file, a directory --output is where its
+            # pages went (as for the conversion below), so it is what clears.
+            clear_dir = (
+                output
+                if output is not None
+                and not all_projects
+                and not _is_stdout_target(output)
+                and not _output_path_is_file(output)
+                else None
+            )
+            _clear_output_files(
+                input_path, all_projects, output_format, output_dir=clear_dir
+            )
             if clear_output and not (from_date or to_date or input_path.is_file()):
                 # If only clearing output files, exit after clearing
                 file_ext = get_file_extension(output_format)
@@ -1962,6 +2097,7 @@ def convert(
                 jobs=jobs,
                 failed_projects=failed_projects,
                 force=force,
+                show_temp_projects=show_temp_projects,
             )
 
             # Count processed projects
@@ -2029,6 +2165,7 @@ def convert(
                         expand_paths,
                         filter_path,
                         theme=resolved_theme,
+                        show_temp_projects=show_temp_projects,
                     )
                     return
                 _render_provider_input_file(
@@ -2110,11 +2247,15 @@ def convert(
         # print a success line on top of its own "is current, skipping
         # regeneration" line, and don't claim to have "combined" anything
         # when only session files were written.
+        # A suffix-less --output is a directory: every page goes under it,
+        # the session pages too, as it does for --all-projects. A file
+        # suffix names the combined page (or the single transcript's page).
+        output_is_dir = output is not None and not _output_path_is_file(output)
         report = RegenerationReport()
         output_path = convert_jsonl_to(
             output_format,
             input_path,
-            output,
+            None if output_is_dir else output,
             from_date,
             to_date,
             write_individual,
@@ -2126,19 +2267,21 @@ def convert(
             # User's `-o` path is a one-off export, not a cached artifact:
             # don't occupy a cache slot keyed by an arbitrary destination.
             update_cache=output is None,
+            output_root=output if output_is_dir else None,
             write_combined=write_combined,
             no_timestamps=no_timestamps,
             no_recaps=no_recaps,
             theme=resolved_theme,
-            # An explicit `-o` *file* always regenerates: the version-marker
-            # skip only knows the embedded version, not which source produced
-            # the file, so it would keep stale content at a user-chosen path
-            # (issue #221). Scoped to file destinations — directory exports
-            # keep the cache's per-source incremental skip (is_transcript_stale),
-            # which already tracks the source (a different transcript to the
-            # same dir still regenerates), and `--all-projects` calls this
-            # with output=None anyway, so its skip is never forced.
-            force_regenerate=output is not None and _output_path_is_file(output),
+            # An explicit `-o` always regenerates: the version-marker skip
+            # only knows the embedded version, not which source produced the
+            # file, so it would keep stale content at a user-chosen path
+            # (issue #221). A directory too: a single transcript's page is
+            # named after the file alone, and a project's combined page
+            # after nothing of the project, while the cache's skip
+            # (is_transcript_stale) checks the version and the message
+            # count, which another source can match. `--all-projects` calls
+            # this with output=None, so its skip is never forced.
+            force_regenerate=output is not None,
             report=report,
             # A single-project conversion has the whole machine to itself,
             # so `--jobs` is the cap for its render fan-out. Whether that
@@ -2150,6 +2293,13 @@ def convert(
                 min(jobs, resolve_render_jobs(None)) if jobs is not None else None
             ),
             force=force,
+        )
+        sweep_project_images(
+            input_path,
+            output if output_is_dir else None,
+            output_format,
+            from_date,
+            to_date,
         )
         # Report only work actually done this run. On a pure skip the converter
         # already printed its "... is current, skipping regeneration" line, so
@@ -2206,6 +2356,33 @@ def convert(
 
 # Registered last, once every subcommand exists, so the default command's
 # --help advertises exactly the subcommands that are really available.
+ENV_ALLOW_HOSTS = "CLAUDE_CODE_LOG_ALLOW_HOSTS"
+
+
+def _split_allow_hosts(
+    _ctx: click.Context, param: click.Parameter, values: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Flatten repeated and comma-separated ``--allow-host`` values.
+
+    Refuses anything URL-shaped: the server compares against the `Host`
+    header, so ``https://box.ts.net/`` would silently never match.
+    """
+    hosts: list[str] = []
+    for value in values:
+        for name in value.split(","):
+            name = name.strip()
+            if not name:
+                continue
+            if "/" in name:
+                raise click.BadParameter(
+                    f"{name!r} looks like a URL; pass the bare hostname "
+                    "(e.g. box.tailnet-name.ts.net)",
+                    param=param,
+                )
+            hosts.append(name)
+    return tuple(hosts)
+
+
 @main.command(name="serve")
 @click.option(
     "--port",
@@ -2284,7 +2461,9 @@ def convert(
         "changes, in the background. Reload a page to see new messages."
     ),
 )
+@_index_interval_option
 @_theme_option
+@_show_temp_projects_option
 @click.option(
     "--jobs",
     "-j",
@@ -2294,6 +2473,22 @@ def convert(
         "Worker processes for the startup refresh and --watch re-conversions "
         "(default: CPU count; 1 disables parallelism). Same as the main "
         "command's --jobs."
+    ),
+)
+@click.option(
+    "--allow-host",
+    "allow_hosts",
+    multiple=True,
+    envvar=ENV_ALLOW_HOSTS,
+    callback=_split_allow_hosts,
+    metavar="HOSTNAME",
+    help=(
+        "Also answer requests addressed to HOSTNAME, for a reverse proxy "
+        "that forwards to loopback but keeps the browser's Host header, "
+        "e.g. `tailscale serve`: pass the machine's MagicDNS name "
+        "(box.tailnet-name.ts.net). Repeatable or comma-separated. The "
+        "server still listens on 127.0.0.1 only; anyone the proxy lets in "
+        f"can read the whole archive. Env: {ENV_ALLOW_HOSTS}."
     ),
 )
 def serve(
@@ -2307,7 +2502,10 @@ def serve(
     no_index: bool,
     watch_sources: bool,
     theme: Optional[str],
+    show_temp_projects: bool,
     jobs: Optional[int],
+    allow_hosts: tuple[str, ...],
+    index_interval: float,
 ) -> None:
     """Serve the projects directory over loopback, with full-archive search.
 
@@ -2351,7 +2549,11 @@ def serve(
         # are current. --no-convert skips it for a fast start.
         click.echo(f"Refreshing {projects_path}...")
         process_projects_hierarchy(
-            projects_path, silent=True, theme=resolved_theme, jobs=jobs
+            projects_path,
+            silent=True,
+            theme=resolved_theme,
+            jobs=jobs,
+            show_temp_projects=show_temp_projects,
         )
 
     db_path = get_cache_db_path(projects_path)
@@ -2362,11 +2564,17 @@ def serve(
 
     api = SearchApi(db_path, default_fields=resolved_search_fields)
     server = ArchiveServer(
-        projects_path, api_routes=api.routes(), host="127.0.0.1", port=port
+        projects_path,
+        api_routes=api.routes(),
+        host="127.0.0.1",
+        port=port,
+        extra_hosts=allow_hosts,
     )
     click.echo(f"Serving {projects_path}")
     click.echo(f"  {server.url}/index.html")
     click.echo(f"  {server.url}/search.html")
+    if allow_hosts:
+        click.echo(f"  Also answering as: {', '.join(allow_hosts)}")
     if not no_index and not fts5_available():
         click.echo(
             "  (this SQLite has no FTS5, so archive search is unavailable)", err=True
@@ -2389,8 +2597,18 @@ def serve(
         # the steady state here -- one live project stale per tick means
         # `resolved_jobs == 1` and no pool.
         serve_store = ParsedEntryStore() if entry_store_enabled() else None
+        # And one recent-sessions memo, as `watch` owns one: a tick
+        # re-reads only the recent sessions that changed.
+        from .recent import RecentMemo
 
-        def reconvert(_changed: set[Path]) -> None:
+        serve_memo = RecentMemo()
+        # A tick renders inline unless `--jobs` says otherwise, as in
+        # `watch`: it redoes a session file or two, and cold worker
+        # processes would spend several times its CPU to save a fraction
+        # of a second. The refresh before serving keeps the fan-out.
+        tick_jobs = jobs if jobs is not None else 1
+
+        def hierarchy_pass(only_projects: Optional[set[Path]] = None) -> None:
             # The server never renders. It re-runs the ordinary conversion
             # and lets the pages on disk stay canonical, so a page served
             # over http and the same file opened from file:// can never
@@ -2411,13 +2629,44 @@ def serve(
                 write_combined=False,
                 entry_store=serve_store,
                 theme=resolved_theme,
-                jobs=jobs,
+                jobs=tick_jobs,
+                show_temp_projects=show_temp_projects,
+                recent_memo=serve_memo,
+                only_projects=only_projects,
             )
+
+        def scoped_pass(project_dirs: set[Path]) -> None:
+            from . import recent
+
+            hierarchy_pass(project_dirs)
+            # The full pass writes the recent page; a scoped one leaves it
+            # to us, as for `watch`.
+            try:
+                recent.write_recent_data(
+                    projects_path,
+                    projects_path,
+                    memo=serve_memo,
+                    show_temp_projects=show_temp_projects,
+                )
+            except Exception as exc:
+                click.echo(f"  recent sessions not refreshed: {exc!r}", err=True)
+
+        # A tick converts only the projects that changed; the index, search
+        # and recent pages follow every few minutes or when a session
+        # appears or goes (watch.ScopedArchiveTicks), as under `watch`.
+        ticks = ScopedArchiveTicks(
+            projects_path,
+            full_pass=hierarchy_pass,
+            scoped_pass=scoped_pass,
+            index_interval=index_interval,
+        )
 
         def report(exc: BaseException) -> None:
             click.echo(f"  watch: conversion failed: {exc!r}", err=True)
 
-        engine = WatchEngine([projects_path], reconvert, on_error=report)
+        engine = WatchEngine(
+            [projects_path], ticks.on_change, on_error=report, on_idle=ticks.on_idle
+        )
         # Prime before starting the thread so the baseline is taken at a
         # known moment rather than whenever the thread gets scheduled.
         engine.prime()
@@ -2474,7 +2723,10 @@ def _build_search_index(
     # The same busy timeout as every other cache connection: this one
     # writes, and at SQLite's default 5 s it gave up on a lock the
     # converter's connections would have waited out (issue #332).
-    conn = sqlite3.connect(db_path, timeout=cache_busy_timeout())
+    # mode=rw: never create the cache here (cache.connect_existing_cache).
+    from .cache import connect_existing_cache
+
+    conn = connect_existing_cache(db_path)
     try:
         # Readability first, capability second. `fts5_available` now probes an
         # in-memory database, so it answers the build question even when this
@@ -2607,7 +2859,11 @@ def _build_search_index(
     type=float,
     default=DEFAULT_POLL_INTERVAL,
     show_default=True,
-    help="Seconds between filesystem polls.",
+    help=(
+        "Seconds between polls of the transcripts written in the last ten "
+        "minutes. The whole tree is walked as often as its size allows: on "
+        "every poll for a project, every few seconds for a large archive."
+    ),
 )
 @click.option(
     "--quiet-period",
@@ -2630,7 +2886,9 @@ def _build_search_index(
         "still surfaces instead of starving behind the quiet period."
     ),
 )
+@_index_interval_option
 @_theme_option
+@_show_temp_projects_option
 @click.option("--debug", is_flag=True, default=False, help="Show full tracebacks.")
 def watch(
     input_path: Optional[Path],
@@ -2642,7 +2900,9 @@ def watch(
     interval: float,
     quiet_period: float,
     max_latency: float,
+    index_interval: float,
     theme: Optional[str],
+    show_temp_projects: bool,
     debug: bool,
 ) -> None:
     """Re-convert transcripts as they change, until interrupted.
@@ -2655,7 +2915,8 @@ def watch(
 
     The generated files on disk stay canonical, so anything that reloads
     them picks the changes up: an editor or Obsidian for Markdown, a
-    browser refresh for HTML.
+    browser refresh for HTML -- or the HTML page's follow button, which
+    keeps a session page opened from disk current in place.
     """
     from .watch import WatchEngine
 
@@ -2680,12 +2941,12 @@ def watch(
     # One store for the whole watch, not one per tick: it lets each tick
     # resume its parse from the bytes the previous tick already read,
     # instead of re-reading a growing session's whole history every time
-    # a line lands (entry_store.py, work/watch-mode.md Fix B). Only the
-    # single-project path takes one — `--all-projects` re-converts a
-    # hierarchy and has no single growing file to follow.
+    # a line lands (entry_store.py, work/watch-mode.md Fix B). An
+    # `--all-projects` tick converts only the projects that changed, inline
+    # (watch.ScopedArchiveTicks), which is the path a store reaches.
     from .entry_store import ParsedEntryStore, entry_store_enabled
 
-    store = ParsedEntryStore() if (entry_store_enabled() and not all_projects) else None
+    store = ParsedEntryStore() if entry_store_enabled() else None
     # Likewise one memo of recent-session summaries for the whole watch:
     # each tick rewrites recent-data.js, re-reading only the sessions that
     # changed since the last (recent.RecentMemo).
@@ -2696,42 +2957,86 @@ def watch(
     def refresh_recent() -> None:
         """Keep the recent-sessions page's data current.
 
-        A one-project watch never rewrites the index, so the archive's
-        ``recent.html`` would freeze at the last full run. Its data file
-        is cheap to rebuild (one cache query, plus the entries of the
-        recent sessions that changed since the last tick: ``recent_memo``
-        keeps the rest), so it is rewritten after every tick — but only in the
-        default layout, where the page sits next to the projects and the
-        watched project's cache is the archive's.
+        A one-project watch never rewrites the index, and an archive watch
+        rewrites it only every few minutes, so the archive's ``recent.html``
+        would lag. Its data file is cheap to rebuild (one cache query, plus
+        the entries of the recent sessions that changed since the last tick:
+        ``recent_memo`` keeps the rest), so it is rewritten after every tick
+        — but only in the default layout, where the page sits next to the
+        projects and the watched project's cache is the archive's.
         """
         if output is not None or output_format != "html":
             return
-        if root.parent.resolve() != projects_path.resolve():
+        # An archive watch's root is the archive, whichever it is; a
+        # project's must sit in the projects directory.
+        archive = root if all_projects else projects_path
+        if not all_projects and root.parent.resolve() != projects_path.resolve():
             return
         from . import recent
 
         try:
             recent.write_recent_data(
-                projects_path,
-                projects_path,
+                archive,
+                archive,
                 memo=recent_memo,
                 session_pages=individual,
+                show_temp_projects=show_temp_projects,
             )
         except Exception as exc:
             click.echo(f"  recent sessions not refreshed: {exc!r}", err=True)
 
-    def convert(_changed: set[Path]) -> None:
+    def hierarchy_pass(
+        *, jobs: Optional[int] = 1, only_projects: Optional[set[Path]] = None
+    ) -> None:
+        process_projects_hierarchy(
+            root,
+            silent=True,
+            output_format=fmt,
+            output_dir=output,
+            write_combined=write_combined,
+            generate_individual_sessions=individual,
+            theme=resolved_theme,
+            show_temp_projects=show_temp_projects,
+            jobs=jobs,
+            entry_store=store,
+            recent_memo=recent_memo,
+            only_projects=only_projects,
+        )
+
+    def scoped_pass(project_dirs: set[Path]) -> None:
+        hierarchy_pass(only_projects=project_dirs)
+        refresh_recent()
+
+    # An archive watch converts only the projects a tick changed, and
+    # rewrites the index, search and recent pages every few minutes or when
+    # a session appears or goes (watch.ScopedArchiveTicks). Not with
+    # --output: there the recent page's links are the full pass's to make.
+    ticks = (
+        ScopedArchiveTicks(
+            root,
+            full_pass=hierarchy_pass,
+            scoped_pass=scoped_pass,
+            index_interval=index_interval if output is None else 0,
+        )
+        if all_projects
+        else None
+    )
+
+    def convert(changed: set[Path], *, catch_up: bool = False) -> None:
+        """Convert what is stale. Only the ``catch_up`` before the loop,
+        which may find a lot to do, fans out over worker processes; a tick
+        renders inline. A tick's work is a session file or two, and the
+        workers each start cold (import, empty memo caches), so fanning it
+        out spends several times the CPU to save a fraction of a second:
+        on battery, the wrong trade for a loop that runs all day."""
         started = time.monotonic()
-        if all_projects:
-            process_projects_hierarchy(
-                root,
-                silent=True,
-                output_format=fmt,
-                output_dir=output,
-                write_combined=write_combined,
-                generate_individual_sessions=individual,
-                theme=resolved_theme,
-            )
+        jobs = None if catch_up else 1
+        if ticks is not None:
+            if catch_up:
+                hierarchy_pass(jobs=None)
+                ticks.full_pass_finished()
+            else:
+                ticks.on_change(changed)
         else:
             convert_jsonl_to(
                 fmt,
@@ -2745,6 +3050,7 @@ def watch(
                 generate_individual_sessions=individual,
                 entry_store=store,
                 theme=resolved_theme,
+                render_jobs=jobs,
             )
             refresh_recent()
         click.echo(
@@ -2757,6 +3063,14 @@ def watch(
             traceback.print_exc()
         click.echo(f"  conversion failed: {exc!r}", err=True)
 
+    def idle() -> None:
+        started = time.monotonic()
+        if ticks is not None and ticks.on_idle():
+            click.echo(
+                f"  {time.strftime('%H:%M:%S')}  index refreshed in "
+                f"{time.monotonic() - started:.2f}s"
+            )
+
     engine = WatchEngine(
         [root],
         convert,
@@ -2764,6 +3078,7 @@ def watch(
         quiet_period=quiet_period,
         max_latency=max_latency,
         on_error=report,
+        on_idle=idle,
     )
 
     click.echo(f"Watching {root}")
@@ -2778,7 +3093,7 @@ def watch(
     # where the loop should carry on; this one is fatal, and gets the
     # same one-line diagnosis `convert` gives rather than a traceback.
     try:
-        convert(set())
+        convert(set(), catch_up=True)
     except Exception as e:
         if debug:
             traceback.print_exc()
@@ -2791,7 +3106,8 @@ def watch(
         click.echo("\nStopping.")
     click.echo(
         f"{engine.stats.conversions} conversions, "
-        f"{engine.stats.polls} polls, {engine.stats.errors} errors."
+        f"{engine.stats.polls} polls ({engine.stats.walks} full walks), "
+        f"{engine.stats.errors} errors."
     )
 
 

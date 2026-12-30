@@ -4,7 +4,7 @@ This guide covers development setup, testing, architecture, and release processe
 
 ## Prerequisites
 
-- Python 3.10+, linked against SQLite 3.35+ (the cache's minimum, `MIN_SQLITE_VERSION` in `claude_code_log/migrations/runner.py`)
+- Python 3.11+, linked against SQLite 3.35+ (the cache's minimum, `MIN_SQLITE_VERSION` in `claude_code_log/migrations/runner.py`)
 - [uv](https://docs.astral.sh/uv/) package manager
 
 ## Getting Started
@@ -62,7 +62,7 @@ work/                   # Plans, TODOs, in-flight design docs
 
 The project uses:
 
-- Python 3.10+ with uv package management
+- Python 3.11+ with uv package management
 - Click for CLI interface
 - Textual for Terminal User Interface
 - Pydantic for data modeling and validation
@@ -113,6 +113,17 @@ just test-all
 # Tests with coverage
 just test-cov
 ```
+
+### Host Settings Don't Reach the Tests
+
+The test run removes every `CLAUDE_CODE_LOG_*` variable (and the other
+settings the package reads, such as `CODEX_HOME`) from its environment
+before anything imports the package, and the pytest header lists the
+ones it removed. Exporting `CLAUDE_CODE_LOG_THEME=minimal` in your shell,
+say, no longer changes what the tests check. A test that needs a setting
+sets it with `monkeypatch.setenv`. `test/host_env.py` holds the list, and
+`test/test_host_env_isolation.py` fails if the package starts reading a
+variable that the list doesn't cover.
 
 ### Snapshot Testing
 
@@ -192,6 +203,18 @@ Browser tests require Chromium:
 uv run playwright install chromium
 ```
 
+A few of them (marked `engines`) also run in Firefox and WebKit, and skip
+where those aren't installed:
+
+```bash
+uv run playwright install firefox webkit
+uv run pytest -m engines -n0
+```
+
+A browser test launches either through `launch_engine`
+(`test/conftest.py`). `REQUIRE_BROWSER_ENGINES=1` makes a missing engine
+fail its tests instead of skipping them, as in CI.
+
 ### Why Test Categories?
 
 The test suite is categorized because different async frameworks conflict:
@@ -216,17 +239,70 @@ HTML coverage reports are generated in `htmlcov/index.html`.
 
 ### What CI runs
 
-`.github/workflows/ci.yml` has three jobs. `test` runs the unit and TUI
+`.github/workflows/ci.yml` has four jobs. `test` runs the unit and TUI
 suites plus ruff and pyright over the OS × Python matrix; its primary cell
 (ubuntu, Python 3.12) also runs the benchmark suite, the JavaScript lint
 and the JS, CSS, JSON and YAML formatting check, and measures coverage.
 `browser` runs the Playwright suite at the same time, on one Python per
 OS: those tests exercise the pages' JavaScript in Chromium, so the OS axis
-stays and the Python axis does not. `coverage` waits for both, combines
-the primary cells' `.coverage` data files, and publishes the reports and
+stays and the Python axis does not. `engines` runs the tests marked
+`engines` in Firefox and WebKit, on ubuntu. `coverage` waits for `test`
+and `browser`, combines the primary cells' `.coverage` data files, and publishes the reports and
 the PR comment. The browser suite is the longest step, so running it
 beside the matrix instead of after it on every cell is what keeps a CI
 run short (issue #359).
+
+### Claude PR review
+
+[`claude-pr-review.yml`](.github/workflows/claude-pr-review.yml) posts an
+advisory Claude review on each pull request whose branch is in this
+repository: when it is opened or marked ready, and on every push, when it
+covers only what is new. It isn't a required check. Drafts, bot PRs and
+titles containing `[skip-review]` or `[WIP]` are skipped.
+
+The prompt is [`.claude/commands/pr-review.md`](https://github.com/daaain/claude-code-log/blob/main/.claude/commands/pr-review.md),
+read from the base branch. The same file is the `/pr-review` command in
+Claude Code. A PR from a fork gets no secrets, so CI skips it, and a
+maintainer reviews it locally:
+
+```bash
+/pr-review 123 --no-post   # print the review
+/pr-review 123 --post      # post it on the PR
+```
+
+That reads the PR's files from git and never checks its branch out, so a
+stranger's settings, hooks and code stay off your machine.
+
+A security flaw the review finds that is already on `main` is never posted.
+[`report-private-findings.sh`](.github/scripts/report-private-findings.sh)
+files it as a private vulnerability report instead (see
+[SECURITY.md](https://github.com/daaain/claude-code-log/blob/main/SECURITY.md)).
+
+The reviewer has no web access, so that nothing it reads can talk it into
+sending a private finding out. To check a claim about a library it reads the
+source instead: the workflow unpacks the locked runtime dependencies into the
+checkout, as wheels, without running any of the PR's code.
+
+The workflow needs, in Settings → Secrets and variables → Actions:
+
+- secret `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`
+- variable `ADVISORY_APP_CLIENT_ID` and secret `ADVISORY_APP_PRIVATE_KEY`, of a
+  GitHub App whose only permission is "Repository security advisories: Read and
+  write", installed on this repository alone
+
+It also needs private vulnerability reporting turned on, in Settings → Advanced
+Security.
+
+[This link](https://github.com/settings/apps/new?name=claude-code-log-advisories&description=Files%20the%20Claude%20PR%20review%27s%20private%20findings&url=https%3A%2F%2Fgithub.com%2Fdaaain%2Fclaude-code-log&public=false&webhook_active=false&repository_advisories=write)
+fills in the form for that app. Then generate a private key, install the app on
+this repository, and set both (deleting the key file afterwards):
+
+```bash
+gh variable set ADVISORY_APP_CLIENT_ID --body "<client id>"
+gh secret set ADVISORY_APP_PRIVATE_KEY < key.pem
+```
+
+`test/test_claude_pr_review.py` runs the workflow's steps against a fake `gh`.
 
 ### Testing Resources
 
@@ -358,7 +434,11 @@ when available memory is under ~2.4× those bytes — the conversion
 then runs store-less at its pre-store footprint; an explicit `=1`
 forces the store past the valve. See
 [dev-docs/application_model.md § 2.9](dev-docs/application_model.md)
-for its correctness guards.
+for its correctness guards. "Transcript bytes", here and in every
+memory check below, are the top-level session files' bytes less the
+image base64 a parse doesn't keep in memory, which the cache counts
+per file (`utils.resident_transcript_bytes`); on image-heavy projects
+that is most of the file.
 
 A project's own pages and session files are additionally rendered in
 parallel worker processes, on by default at the CPU count. Set
@@ -366,8 +446,9 @@ parallel worker processes, on by default at the CPU count. Set
 pin a worker count. It earns its keep on the runs that matter — an
 incremental run over a real archive measured 93.2s → 34.6s on 16 cores —
 at the cost of more total CPU, since each worker starts with a cold memo
-cache. Workers are *fed*, not self-loading: each unit crosses the process
-boundary carrying its own entry slice and (for session files) its slice
+cache. `watch` and `serve --watch` therefore fan out only for their first
+conversion; their ticks render inline. Workers are *fed*, not self-loading: each unit
+crosses the process boundary carrying its own entry slice and (for session files) its slice
 of the fragment store, so workers verify-and-reuse formatted fragments
 instead of re-formatting, and no worker loads the project's transcript.
 Small projects are excluded outright, and the worker count is capped
@@ -587,6 +668,12 @@ for every change:
   toggle × fold depth × branch mode with the timeline open, search and
   live updates included; extend it when adding a message type.
 
+The tests that check one route to the output against another (memoized
+against plain, streamed, session-scoped or incremental against a full
+render, parallel against serial) run in both themes: the module assigns
+`theme = run_in_both_themes("convert_jsonl_to")` from `test/conftest.py`.
+Give a new performance path's equivalence tests the same line.
+
 To compare how long a page takes to load and lay out in each theme, run
 `uv run python scripts/bench_page_load.py` (the minimal theme lays the
 transcript out once, as the DAG grid — dev-docs/minimal-theme.md § 5).
@@ -645,7 +732,9 @@ The tool implements a SQLite-based caching system for performance:
   the lock). Against other processes connections wait 30 s
   (`CLAUDE_CODE_LOG_CACHE_TIMEOUT` overrides, in seconds), and a project
   locked out is retried after the pool rather than failed. A pass compacts
-  an oversized WAL before it starts and truncates the WAL when it ends. A
+  an oversized WAL before it starts and truncates the WAL when it ends,
+  after a `VACUUM` when at least a fifth of the cache (and 64 MB) is free
+  pages (`CLAUDE_CODE_LOG_CACHE_COMPACT=0` turns that off). A
   refresh of a project the cache already holds runs in one scope
   (`CacheManager.atomic_refresh`): while it parses, its entry rows go to a
   spool file beside the cache (`<cache>.spool-<pid>-<n>`, `refresh_spool.py`),

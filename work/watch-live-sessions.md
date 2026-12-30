@@ -1,6 +1,14 @@
 # `serve --watch` latency on a large archive — findings and plan
 
-Status: investigation done, nothing implemented. Follows PR #321
+Status (2026-12-13): track A landed with PR #321. Track B landed in
+another form: the scoped tick (B.6) as `watch.ScopedArchiveTicks`, for
+`watch --all-projects` and `serve --watch` alike, with the index timer (B.7)
+as `--index-interval` but no on-demand control; the live-session registry
+(B.4–5) was not needed once two-speed polling made the archive scan cheap,
+and the "Now Playing" follow-up became the recent sessions page. The
+September branches that implemented B are not kept.
+
+Originally: investigation done, nothing implemented. Follows PR #321
 ("Make watch ticks cheap"), whose measurements were taken on a 217-file
 archive with a few hundred entries per file. This note re-measures on
 cboos's Windows archive, which has a different shape, and finds two
@@ -237,6 +245,23 @@ needs on big files; track B is unchanged.
    step and can ship after 4–7.
 
 ### C. The per-tick O(entries) costs (§4), each its own PR
+
+**Status (2026-12-18).** The cProfile shares in §4 overstate whatever
+makes millions of small calls, `deepcopy` above all. Timed per phase
+without a profiler, on a 195 MB session with 37 sub-agents (22k
+entries), one appended line cost **5.7 s** of CPU: the trunk's row
+rewrite and merge 2.2 s, the sub-agent uuid scan 1.1 s, the store's deep
+copies 0.45 s, the sub-agent transcripts reloaded from the cache 0.44 s,
+`get_file_states` 0.64 s — most of that a `setdefault` building a
+Pydantic model per row. A normal session (13 MB) cost **0.63 s**. Landed
+on `watch-tick-diary`: one model per file in `get_file_states`, the
+session file map read only for the sessions asked about, no sub-agent
+scan on a silent load, shallow store handouts (item 9, by a contract
+instead of by making the mutators copy; plugins, which can't be held to
+one, get a deep copy of each message), one `vm_stat` fork a tick.
+Now **4.2 s** and **0.40 s**. What is left on the big session is item 11
+(2.35 s of the 4.2) and the sub-agent reload; item 10 would save at most
+0.24 s.
 
 9. **Stop copying the file to read a line.** Decide the store's mutation
    contract: find the consumers that mutate (`git grep` for in-place

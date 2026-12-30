@@ -293,13 +293,16 @@ A pure function of (DOM, lane modes), in `relayout()`:
 6. **Write** (MutationObserver disconnected; the only layout read,
    the viewport width, happens before it): engine classes (`dag-hidden`,
    `dag-entry`, `dag-block`, `dag-owner`, `dag-in`, `dag-sN`, `dag-lc-x`,
-   `dag-split`, `dag-col`, `dag-colin`, `dag-ack`) diffed per element; `grid-row`,
+   `dag-split`, `dag-alone`, `dag-col`, `dag-colin`, `dag-ack`) diffed per element; `grid-row`,
    `grid-column` and `--dag-tag` only when changed; `--dag-slots` (the rail
    column widens by one `--dag-step` per slot) and `--dag-cols` on the
    stage (and `dag-panes` for phone columns), `dag-wide` / `--dag-min` /
    `--dag-view` on `<body>`; the column
    chrome; branch controls ensured on every spawn card (overflow: `hidden`
-   on the extra lanes' controls, the `+N more branches` toggle).
+   on the extra lanes' controls, the `+N more branches` toggle). When more
+   than `BULK_ROWS` (256) rows change — the first relayout, a swap — the
+   classes and placements are written with `dag-on` off and it comes back
+   after them (§ 5, *WebKit*).
 7. **Draw** (`draw`): one batched read of the few rows the rail needs (spawn,
    merge, first / last shown row of each lane), then the SVG in `#dag-rail`
    is rebuilt. Paths carry `data-lane` and `data-part` (`fork`, `lane`,
@@ -309,7 +312,16 @@ A pure function of (DOM, lane modes), in `relayout()`:
 
 `dag-split` marks a tool pair whose halves are separated by interleaved rows
 (a synchronous spawn and its result): both halves then show their own gutter
-and dot.
+and dot. `dag-alone` marks the shown half of a pair whose other half the
+filter or a search hides, and makes it a row of its own: a first half's
+gutter takes its own height instead of hanging into the hidden half's (and
+over the next row), and a last half gets its own gutter and dot, as a split
+one does. A Thinking + Assistant pair's token figures (`.mn-tok-pair`) stay
+on whichever half shows, at every width. The engine reads each card's
+hiding classes anyway; a sibling `:has()` reading them instead restyled the
+previous node's subtree on every filter and search change (an Assistant
+toggle on a 1,134-card page went from ~96ms to ~181ms). Triples
+(`pair_middle`) are left as they are.
 
 ## 4. Ownership and triggers
 
@@ -326,8 +338,8 @@ inline `display`; filter and search own their classes.
 | MutationObserver on `#transcript` (structure; `style` on `.children`; a card's hidden classes changing) | relayout in the next frame |
 | `claudeLogOnRehydrate` (live swap or patch) | re-observe a swapped `#transcript`; relayout in a microtask, coalesced over the update's rehydrate calls — before the browser lays out or paints the new markup (a patched card's control and classes come back) |
 | ResizeObserver on `#transcript`, `resize`, the phone media query | redraw only — relayout when phone columns (`dag-panes`, sized to the viewport) are shown, or the phone query flips with columns |
-| `animationend` of `live-new-in` (a live card's fade-in, a transform) | redraw only: the rail measured the card mid-way |
 | a 30 s timer, on a live page | relayout while a lane runs (its `quiet …` label), or if one stopped / started reading as running |
+| `claudelog:live` on `document` (follow pressed or released on a `file://` page) | relayout now: the page became live, or stopped being |
 | branch control / column head / toolbar click, a reveal that opens a lane | relayout now |
 | hidden page | deferred until `visibilitychange` |
 
@@ -454,7 +466,8 @@ re-measured with this one.) The page now lays out once:
   type shown it removes nothing and rewrites the counts just written;
   ≈ 70ms). Session summaries are measured in the first frame *after*
   `DOMContentLoaded` (a frame during the parse would measure a hidden
-  stage). Earlier (P8): `minimal.js` measures the toolbar from its
+  stage), and after a live update in the frame after it (*WebKit*,
+  below). Earlier (P8): `minimal.js` measures the toolbar from its
   ResizeObserver, not at parse time, and writes `--mn-bar-h` /
   `--mn-filter-h` only when they change (a root custom property restyles
   every element; `tokens.css` declares the usual 46px / 0px).
@@ -469,6 +482,56 @@ when the parse ends, nothing measures the stage while it is hidden
 (animation frames requested during the parse are run at its end, the
 earliest a real frame could), and every layout read once it shows happens
 with `dag-on` set.
+
+**WebKit: many rows at once.** Once a page has been laid out, WebKit
+restyles each grid item whose inline placement changes on its own, at a
+cost that grows with the square of their number. A swap (§ 8) or the
+first relayout writes every row: after a swap, the rail's first
+measurement took 14–17s in Safari 27 on a 2,465-card session (0.06s in
+Chromium), and the combined sample (1,436 cards) took 49s in Playwright's
+WebKit 27.2. Card count alone doesn't bring it on: 1,600 plain
+question/answer cards swapped in 0.7s. So a relayout that changes more
+than `BULK_ROWS` (256) rows takes `dag-on` off the stage, writes, and puts
+it back: one full restyle instead. The swap then takes 1.3s on the sample
+in WebKit and 0.1s of draw on the 2,465-card session in Safari; in
+Chromium it costs one extra restyle (a 0.47s swap became 0.50s). Fewer
+rows (a patch's new cards) are written in place, where they are cheaper:
+on the 2,465-card page in WebKit, 100 rows cost 60ms more than one, 500
+rows 720ms more, and the full restyle about 280ms.
+
+**WebKit: one layout per update.** A full layout of a large page is
+expensive in WebKit (0.2–0.9s on the 2,465-card session, where Chromium
+takes 0.1–0.25s), so a live update lays the page out once, as the grid
+with the new cards placed:
+
+- **Session summaries are measured in the next frame** (`minimal.js`,
+  `decorateNextFrame`), as at load. Measured as the rehydrate hooks ran,
+  before the engine placed the new rows a microtask later, they cost a
+  whole layout thrown away: 0.9s of a 1.6s swap of the session in WebKit,
+  0.2s of 0.5s in Chromium.
+- **Following scrolls after the engine** (`live_update.js` queues
+  `scrollToEnd` as a microtask, behind the engine's relayout): the scroll
+  reads the page's height, and read first it laid the page out with the
+  new cards unplaced — 0.4–0.9s of each update in WebKit.
+- **A new card is tinted, not moved** (`layout.css`, `mn-live-new`: an
+  inset box-shadow in `--note` that fades over 1.2s, in place of the
+  classic slide and fade, `live-new-in`). In WebKit an opacity or
+  transform animation on a card of the grid lays the whole grid out when
+  it starts and again when it ends — 0.21s each on the session — while a
+  box-shadow only repaints. A card that doesn't move also needs no redraw
+  of the rail once it lands.
+
+Measured in Playwright's WebKit 27.2, median of three swaps (the same
+swap with only `BULK_ROWS` before): the session 1.80 → 1.42s, the sample
+1.35 → 1.12s; in Chromium 0.57 → 0.43s and 0.37 → 0.31s. A patch, which
+is most updates, loses the early scroll's layout and the animation's two.
+
+`test_minimal_swap_browser.py` checks, in Chromium: that a swap writes its
+rows with the grid off and a one-card patch doesn't toggle it; that no
+layout is read before the engine has placed every row, for a swap in
+isolation and while following from disk (the swap and the patch after
+it); that a new card's animation is a box-shadow alone; and, in WebKit
+where it is installed, the sample's swap time.
 
 **Conversion (P8).** `scripts/bench_render.py --theme {classic,minimal}`
 on the eight `test/test_data/real_projects` (19MB of transcripts, 4
@@ -551,8 +614,9 @@ transcript:
   so a workflow agent reads as *running* only where a run is linked
   without one.
 - **Client** (`minimal_dag.js`, rule revised in P7c): an `open` lane reads
-  as **running** on a page served live (`window.claudeLogLiveUpdate` —
-  never from `file://`), **however long it has been quiet**: agents wait on
+  as **running** on a page kept current (`window.claudeLogLiveUpdate.active`:
+  served live, or followed from `file://` — a static page never), **however
+  long it has been quiet**: agents wait on
   background processes, watchers and Monitor tasks that can run silently
   for hours. Its label says how long instead — `running · quiet 42m`
   (`2h 5m`, `2d 3h`), from the lane's last activity (its newest card, or a
@@ -835,23 +899,29 @@ other of the same origin.
 
 **Index** (`index_rows.html`, `mn_project_row`). One row per project
 instead of a card: the name (a link to the combined transcript) and dim
-mono metadata — sessions (else files), messages, tokens in / out
-(`token_totals`, the transcript header's split), the date range
+mono metadata — sessions (else files), messages, tokens `new · out`
+(`token_totals`: new is input + cache creation; cache reads, which count
+the same context again each turn, are left to the tooltip), the date range
 (`project_when`; the files' last modification without one). The full
 classic figures are the metadata's `title`. A project with sessions is a
 `<details>` whose summary is the row; opening it lists the sessions newest
 first (`index_sessions`) in the transcript's row language: a gutter with
 the first message's date and time, a user-coloured dot on a rail (each
 row's background draws its piece of the hairline), then title, first
-prompt and `id · msgs`. The header's meta line sums the archive the same
-way; the classic summary cards are not rendered. The session finder
+prompt and `id · msgs · peak · new · out` (peak: the largest context one
+main-thread turn sent, left out where unknown). The header's meta line
+sums the archive the same way as a project row (`new · out`); the classic
+summary cards are not rendered. The session finder
 (`components/search.html`, unchanged) keeps working because the rows keep
 its hooks (`.project-card`, `.project-name a`, `.project-stats`,
 `.session-link` with `.session-preview` / `.session-link-meta`); it sits
 in a sticky bar with the *Search all transcripts* link, and its results
 open under the bar, scrolling inside it. *Search only visible* (a
 transcript filter option) is hidden. `--expand-paths` keeps its folder
-tree, one hairline per level.
+tree, one hairline per level. Temp-dir projects follow the list (or the
+tree) in a collapsed `.mn-temp-projects` group whose summary borrows the
+rows' chevron; its rows are ordinary `mn_project_row`s, so the finder
+indexes them (application_model.md § 2.18 has the classification).
 
 **Search page.** The header carries the toggle (the query form is hidden
 until the server answers, and the setup panel shown from `file://` needs

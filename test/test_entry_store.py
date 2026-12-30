@@ -1014,3 +1014,210 @@ class TestHierarchyCallerOwnedStore:
         self._tick(off_projects)
 
         assert _session_files(on_jsonl.parent) == _session_files(off_jsonl.parent)
+
+
+def test_a_refresh_that_fails_to_commit_leaves_nothing_in_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The incremental refresh puts each modified file's entries (and its
+    resumable prefix) in the store before the merge commits their rows.
+    If the merge then fails, the cache is as it was, but a store kept by
+    a watch would still hold the parse, and the retry (the pass's own,
+    or the next tick) would take the store's entries and never write the
+    rows: the file reads as current with its new lines missing. So a
+    refresh that fails forgets what it put."""
+    import sqlite3
+
+    from claude_code_log.cache import CacheManager
+
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(tmp_path / "cache.db"))
+    work_dir = _copy_project(tmp_path)
+    trunk = _busiest_trunk(work_dir)
+    store = ParsedEntryStore()
+    convert_jsonl_to("html", work_dir, silent=True, entry_store=store)
+
+    refreshed: list[bool] = []
+    real_refresh = converter._incremental_cache_refresh
+
+    def spy(*args: Any, **kwargs: Any) -> bool:
+        refreshed.append(real_refresh(*args, **kwargs))
+        return refreshed[-1]
+
+    monkeypatch.setattr(converter, "_incremental_cache_refresh", spy)
+    real_merge = CacheManager._merge_refresh
+    attempts: list[int] = []
+
+    def locked_once(self: CacheManager, *args: Any, **kwargs: Any) -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_merge(self, *args, **kwargs)
+
+    monkeypatch.setattr(CacheManager, "_merge_refresh", locked_once)
+    _append_entry(trunk, "appended-after-a-failed-merge", "one more prompt")
+    try:
+        convert_jsonl_to("html", work_dir, silent=True, entry_store=store)
+    except sqlite3.OperationalError:
+        pass  # whether the conversion reports or raises it, the retry follows
+    convert_jsonl_to("html", work_dir, silent=True, entry_store=store)
+
+    assert len(attempts) >= 2, "the merge never ran twice"
+    assert refreshed and refreshed[-1], "the retry was not the incremental refresh"
+    with sqlite3.connect(tmp_path / "cache.db") as conn:
+        stored = conn.execute(
+            "SELECT COUNT(*) FROM messages m JOIN cached_files f ON f.id = m.file_id"
+            " WHERE f.file_name = ? AND m._uuid = ?",
+            (trunk.name, "appended-after-a-failed-merge"),
+        ).fetchone()[0]
+    conn.close()
+    assert stored == 1
+
+
+class _RecordingStore(ParsedEntryStore):
+    """Remembers each list it comes to hold, as it was when stored."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.recorded: list[tuple[str, list[Any], list[dict[str, Any]]]] = []
+
+    def _record(self, path: Path, entries: list[Any]) -> None:
+        self.recorded.append((path.name, entries, _dump(entries)))
+
+    def put(self, path: Path, stamp: Any, entries: list[Any], **kwargs: Any) -> None:
+        super().put(path, stamp, entries, **kwargs)
+        held = self._held.get(str(path))  # pyright: ignore[reportPrivateUsage]
+        if held is not None:
+            self._record(path, held[1])
+
+    def put_prefix(self, path: Path, *args: Any, **kwargs: Any) -> None:
+        super().put_prefix(path, *args, **kwargs)
+        held = self._prefixes.get(str(path))  # pyright: ignore[reportPrivateUsage]
+        if held is not None:
+            self._record(path, held.entries)
+
+
+class TestHandoutContract:
+    """What a consumer may do to the entries the store hands it.
+
+    Handouts are shallow copies: each entry is a new object, so a
+    consumer may reassign an entry's own fields (``_integrate_agent_entries``
+    re-ids sub-agent entries, dedup re-parents around dropped copies),
+    but the values it holds are the store's, so nothing may change one in
+    place. A deep copy made that safe by construction and cost 243 ms a
+    get on a 22k-entry session, against 34 ms for the shallow one.
+
+    This holds every held list against what it was when stored, across
+    watch-shaped ticks over the fixtures that exercise the pipeline's
+    transformations: sub-agents spliced and nested, teammates, async
+    agents, workflows, dedup.
+    """
+
+    FIXTURES = (
+        AGENT_PROJECT,
+        Path(__file__).parent / "test_data" / "nested_agents",
+        Path(__file__).parent / "test_data" / "teammates",
+        Path(__file__).parent / "test_data" / "async_agents",
+        Path(__file__).parent / "test_data" / "workflow_basic",
+        Path(__file__).parent / "test_data" / "minimal_showcase",
+    )
+
+    def test_no_conversion_changes_what_the_store_holds(self, tmp_path: Path) -> None:
+        projects = tmp_path / "projects"
+        projects.mkdir()
+        trunks = [_busiest_trunk(_copy_project(projects, f)) for f in self.FIXTURES]
+        store = _RecordingStore()
+
+        for tick in range(4):
+            if tick:
+                for trunk in trunks:
+                    _append_entry(trunk, f"handout-{tick}", f"message {tick}")
+            converter.process_projects_hierarchy(
+                projects, silent=True, write_combined=False, jobs=1, entry_store=store
+            )
+
+        assert store.hits and store.prefix_hits, "the store was never consumed"
+        assert {name for name, _l, _d in store.recorded} == {t.name for t in trunks}
+        for name, held, dumped in store.recorded:
+            assert _dump(held) == dumped, f"a consumer changed {name}'s held entries"
+
+    def test_a_plugin_editing_in_place_does_not_reach_the_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tool call with no typed input is rendered from the entry's own
+        ``ToolUseContent``, so a transformer's edit in place landed in the
+        held entry, and the next tick's row rewrite (every tick's, on a
+        session with sub-agents) stored it over the transcript's value."""
+        from claude_code_log import plugins
+        from claude_code_log.cache import CacheManager, get_library_version
+        from claude_code_log.models import ToolUseContent, ToolUseMessage
+
+        edits: list[str] = []
+
+        class _Redacts:
+            name = "test.redacts"
+            priority = 1
+            applies_to = (ToolUseMessage,)
+
+            def transform(self, content: Any, meta: Any) -> None:
+                if (
+                    isinstance(content.input, ToolUseContent)
+                    and content.tool_name == "mcp__x__y"
+                ):
+                    content.input.input["action"] = "REDACTED"
+                    edits.append(content.tool_use_id)
+
+        monkeypatch.setattr(plugins, "_cached_transformers", [_Redacts()])
+        fixture = Path(__file__).parent / "test_data" / "async_agents"
+        project = _copy_project(tmp_path, fixture)
+        trunk = _busiest_trunk(project)
+        store = ParsedEntryStore()
+
+        def tick() -> None:
+            convert_jsonl_to(
+                "html", project, silent=True, write_combined=False, entry_store=store
+            )
+
+        tick()
+        call = {
+            "type": "assistant",
+            "timestamp": "2025-07-03T18:00:00Z",
+            "parentUuid": None,
+            "isSidechain": False,
+            "userType": "human",
+            "cwd": "/tmp",
+            "sessionId": trunk.stem,
+            "version": "1.0.0",
+            "uuid": "mcp-call",
+            "message": {
+                "id": "m1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu1",
+                        "name": "mcp__x__y",
+                        "input": {"action": "original"},
+                    }
+                ],
+                "stop_reason": None,
+                "stop_sequence": None,
+            },
+        }
+        with trunk.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(call) + "\n")
+        tick()
+        _append_entry(trunk, "after-the-call", "one more tick")
+        tick()
+
+        assert edits, "the plugin never saw the call"
+        assert store.hits, "the store was never consumed"
+        cached = CacheManager(project, get_library_version()).load_cached_entries(trunk)
+        assert cached is not None
+        inputs = [
+            e.message.content[0].input  # pyright: ignore
+            for e in cached
+            if getattr(e, "uuid", None) == "mcp-call"
+        ]
+        assert inputs == [{"action": "original"}]

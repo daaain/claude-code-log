@@ -86,6 +86,21 @@ On a phone, and in a branch's column, the gutter is left-aligned and the
 icon comes before the role instead of after it. The icons are decoration:
 screen readers, search and the filter read the role's text as before.
 
+An assistant turn's gutter also shows its tokens, on two lines: the
+context it sent, then its output. `98k+20k` over `364` means about 98k
+tokens read back from the prompt cache plus 20k new ones (input the cache
+didn't already hold, including what the turn wrote to it), and 364 output
+tokens. A turn with no cache shows a single number. Hover a figure for the
+exact counts.
+
+The transcript header, and each session on the project index, sums a
+session up as `183k peak · 283k new · 155k out`. **Peak** is the largest
+context any one turn sent: how full the context window got, which is what
+to watch if you like to compact early. **New** and **out** are the
+session's new input and output tokens. Cache reads aren't added up: every
+turn reads the same context again, so their total grows with how long a
+session runs, not with how big it got. Project lines show `new · out`.
+
 Long content shows a **two- or three-line preview** that fades out, with a
 `+ N lines` label: a long tool output, file, diff, Bash script, sub-agent
 prompt or sub-agent answer. Click the preview (or the label) to open it
