@@ -19,11 +19,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from test.host_env import TEST_SETTINGS, is_host_setting
 
 PACKAGE = Path(__file__).resolve().parent.parent / "claude_code_log"
 
 
+# The marker keeps the per-test cache path (conftest.py) out of the listing.
+@pytest.mark.default_cache_path
 def test_no_host_setting_is_visible() -> None:
     """Only the run's own settings, with its own values (TEST_SETTINGS)."""
     visible = {name: os.environ[name] for name in os.environ if is_host_setting(name)}

@@ -108,6 +108,9 @@ def servers(archives: dict[str, Path]) -> Iterator[dict[str, Any]]:
         yield running
 
 
+# The module-scoped `archives` caches at the default location, before the
+# per-test cache path is set; `servers` must open the same database.
+@pytest.mark.default_cache_path
 @pytest.mark.parametrize("theme", THEMES)
 def test_archive_search_rows(page: Page, servers: dict[str, Any], theme: str) -> None:
     page.goto(f"{servers[theme].url}/search.html?q=findme")
