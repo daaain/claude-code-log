@@ -14,6 +14,7 @@ converter.py). These tests pin the properties that make that safe:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -55,6 +56,20 @@ def _build_projects_dir(root: Path, name: str) -> Path:
             mtime = _MTIME_BASE + i * 100 + j * 10
             os.utime(dest, (mtime, mtime))
     return projects_dir
+
+
+def _name_sessions_after_files(projects_dir: Path) -> None:
+    """Give each copy the session ID its filename says, as real transcripts have.
+
+    The samples keep their own IDs, so their sessions read as archived and
+    staleness checks skip them.
+    """
+    for transcript in projects_dir.rglob("*.jsonl"):
+        text = transcript.read_text(encoding="utf-8")
+        renamed = re.sub(
+            r'"sessionId":\s*"[^"]*"', f'"sessionId":"{transcript.stem}"', text
+        )
+        transcript.write_text(renamed, encoding="utf-8")
 
 
 def _snapshot_outputs(projects_dir: Path) -> dict[str, bytes]:
@@ -120,6 +135,48 @@ def test_parallel_second_run_takes_cached_fast_path(
     assert "-proj-" not in second_run
     # ...and the index is still (unconditionally) regenerated.
     assert "SENTINEL" not in index_path.read_text(encoding="utf-8")
+
+
+def test_combined_only_second_run_takes_cached_fast_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Session pages a combined-only run never writes don't make it work (#274)."""
+    projects_dir = _build_projects_dir(tmp_path, "projects")
+    _name_sessions_after_files(projects_dir)
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(tmp_path / "cache.db"))
+
+    process_projects_hierarchy(projects_dir, jobs=1, generate_individual_sessions=False)
+    first_run = capsys.readouterr().out
+    assert "cached" not in first_run
+    _assert_all_outputs_exist(projects_dir)
+    assert not list(projects_dir.rglob("session-*.html"))
+
+    process_projects_hierarchy(projects_dir, jobs=1, generate_individual_sessions=False)
+    second_run = capsys.readouterr().out
+    assert "  3 projects cached (" in second_run
+    assert "-proj-" not in second_run
+
+
+def test_combined_only_run_restores_a_missing_later_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no session check behind it, the plan must look past page 1."""
+    projects_dir = _build_projects_dir(tmp_path, "projects")
+    monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(tmp_path / "cache.db"))
+
+    def run() -> None:
+        process_projects_hierarchy(
+            projects_dir, jobs=1, page_size=5, generate_individual_sessions=False
+        )
+
+    run()
+    second_page = projects_dir / "-proj-gamma" / "combined_transcripts_2.html"
+    second_page.unlink()
+
+    run()
+    assert second_page.exists()
 
 
 def test_jobs_clamped_to_stale_project_count(

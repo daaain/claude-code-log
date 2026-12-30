@@ -6968,7 +6968,8 @@ def _plan_project(
     # deleted). The variant/ext/output_dir must mirror what
     # _generate_individual_session_files writes, or every
     # session reads as "not_cached" and the project takes the
-    # slow path on every run.
+    # slow path on every run. A combined-only run writes no session
+    # pages, so a missing or stale one is no work for it (#274).
     stale_sessions = (
         cache_manager.get_stale_sessions(
             valid_session_ids,
@@ -6980,7 +6981,7 @@ def _plan_project(
             ),
             theme=theme,
         )
-        if cache_manager
+        if cache_manager and generate_individual_sessions
         else []
     )
     # Count archived sessions (cached but JSONL deleted)
@@ -6995,7 +6996,19 @@ def _plan_project(
     # - Non-paginated projects store data in html_cache table (via update_html_cache)
     if cache_manager is not None:
         existing_page_count = cache_manager.get_page_count(variant)
-        if existing_page_count > 0:
+        if not generate_individual_sessions:
+            # Without the session check, nothing else would notice a stale
+            # later page, so check them all.
+            combined_stale = _combined_output_is_stale(
+                cache_manager,
+                output_path,
+                dest_dir,
+                combined_ext,
+                page_size,
+                variant,
+                theme,
+            )
+        elif existing_page_count > 0:
             # Paginated project: check page 1 staleness for the
             # current --format/--detail/--compact variant, resolving
             # the page file against dest_dir (--output) like the
