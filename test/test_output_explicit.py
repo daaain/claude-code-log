@@ -20,6 +20,7 @@ import pytest
 from click.testing import CliRunner
 
 from claude_code_log.cli import main
+from claude_code_log.converter import process_projects_hierarchy
 from claude_code_log.html.renderer import check_html_version
 from claude_code_log.json.renderer import JsonRenderer
 from claude_code_log.markdown.renderer import MarkdownRenderer
@@ -344,7 +345,22 @@ class TestDirectoryNoCacheStaleness:
     source ``.jsonl`` vs the combined output). Otherwise a grown session
     serves stale ``combined_transcripts.html`` — the directory analogue of the
     single-file #221 bug. The CACHED directory path (no ``--no-cache``) tracks
-    this via ``is_transcript_stale`` and is unaffected."""
+    this via ``is_transcript_stale`` and is unaffected.
+
+    The same run writes its session pages, which the index links (#406), and
+    rewrites them each time: nothing records what an existing one holds."""
+
+    @staticmethod
+    def _projects_with_two_sessions(root: Path) -> tuple[Path, Path]:
+        projects = root / "projects"
+        project = projects / "-proj"
+        project.mkdir(parents=True)
+        for sid in ("alpha", "beta"):
+            entry = _user_entry(f"FIRST_{sid}", session_id=sid)
+            (project / f"{sid}.jsonl").write_text(
+                json.dumps(entry) + "\n", encoding="utf-8"
+            )
+        return projects, project
 
     def test_grown_session_regenerates_without_cache(self, tmp_path: Path):
         proj = tmp_path / "proj"
@@ -367,16 +383,58 @@ class TestDirectoryNoCacheStaleness:
 
         r2 = runner.invoke(main, [str(proj), "--no-cache"])
         assert r2.exit_code == 0, r2.output
-        # Session pages may be current; only the combined page must regenerate.
-        assert (
-            "combined_transcripts.html is current, skipping regeneration"
-            not in r2.output
-        )
+        assert "skipping regeneration" not in r2.output
         second = combined.read_text(encoding="utf-8")
         assert "SECOND_dir_marker" in second, (
             "stale combined HTML served on a --no-cache directory re-run"
         )
         assert_regenerated(combined, out_mtime)
+        session_page = proj / "session-s.html"
+        assert "SECOND_dir_marker" in session_page.read_text(encoding="utf-8"), (
+            "stale session page served on a --no-cache directory re-run"
+        )
+
+    @pytest.mark.parametrize("ext", ["html", "md"])
+    @pytest.mark.parametrize("write_combined", [True, False])
+    def test_hierarchy_writes_the_session_pages_its_index_links(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ext: str,
+        write_combined: bool,
+    ):
+        projects, project = self._projects_with_two_sessions(tmp_path)
+        cache_db = tmp_path / "cache.db"
+        monkeypatch.setenv("CLAUDE_CODE_LOG_CACHE_PATH", str(cache_db))
+
+        def run() -> None:
+            process_projects_hierarchy(
+                projects,
+                jobs=1,
+                use_cache=False,
+                write_combined=write_combined,
+                output_format=ext,
+            )
+
+        run()
+        index = (projects / f"index.{ext}").read_text(encoding="utf-8")
+        for sid in ("alpha", "beta"):
+            page = project / f"session-{sid}.{ext}"
+            # The Markdown index links a project's combined page, and its
+            # sessions only when there is none.
+            if ext == "html" or not write_combined:
+                assert page.name in index
+            assert page.is_file(), f"index links to missing {page.name}"
+            assert f"FIRST_{sid}" in page.read_text(encoding="utf-8")
+
+        with open(project / "alpha.jsonl", "a", encoding="utf-8") as f:
+            entry = _user_entry("SECOND_alpha", session_id="alpha")
+            f.write(json.dumps(entry) + "\n")
+        run()
+        grown = (project / f"session-alpha.{ext}").read_text(encoding="utf-8")
+        assert "SECOND_alpha" in grown
+        assert (project / f"combined_transcripts.{ext}").exists() == write_combined
+        assert not cache_db.exists()
 
 
 if __name__ == "__main__":

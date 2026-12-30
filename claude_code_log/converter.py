@@ -4281,21 +4281,13 @@ def convert_jsonl_to(
     # when written in place, where it replaced pages of the full view.
     windowed = from_date is not None or to_date is not None
     shown_sessions: Optional[set[str]] = None
-    window_rows: Optional[Dict[str, SessionCacheData]] = None
+    session_rows: Optional[Dict[str, SessionCacheData]] = None
     record_window = True
-    if (
-        input_path.is_dir()
-        and cache_manager is None
-        and generate_individual_sessions
-        and not windowed
-    ):
-        # The session writer needs rows even when no render cache was requested.
-        window_rows = _build_session_data_from_messages(loaded)
     if windowed:
         assert output_path is not None
         if input_path.is_dir():
-            window_rows = _window_session_rows(cache_manager, loaded)
-            shown_sessions = window_session_ids(messages, window_rows)
+            session_rows = _window_session_rows(cache_manager, loaded)
+            shown_sessions = window_session_ids(messages, session_rows)
             if window_sessions is not None:
                 shown_sessions &= window_sessions
             record_window = (
@@ -4318,6 +4310,10 @@ def convert_jsonl_to(
                     and bool(shown_sessions),
                     combined=write_combined,
                 )
+    elif input_path.is_dir() and cache_manager is None and generate_individual_sessions:
+        # The session writer writes a page only for a session with a row,
+        # and there is no cache to read the rows from (#406).
+        session_rows = _build_session_data_from_messages(loaded)
 
     # Update title to include date range if specified
     if from_date or to_date:
@@ -4602,7 +4598,7 @@ def convert_jsonl_to(
                 render_pool=render_pool,
                 fragment_store=fragment_store,
                 restrict_to_sessions=shown_sessions,
-                session_rows=window_rows,
+                session_rows=session_rows,
                 record_rendered=record_window,
             )
 
@@ -5651,10 +5647,12 @@ def _generate_individual_session_files(
             file. Restricted out, it renders complete when its own page's
             load comes around. A date-filtered conversion passes the
             window's sessions (``window_session_ids``). None considers all.
-        session_rows: The session rows to use when there is no cache: a
-            date-filtered conversion passes the ones it chose the window's
-            sessions among (``_window_session_rows``). Without a cache and
-            without them, no session has a row, so none is written.
+        session_rows: The session rows to use when there is no cache. An
+            uncached directory conversion passes the ones it built from the
+            loaded messages; a date-filtered one, those it chose the
+            window's sessions among (``_window_session_rows``). Without a
+            cache and without them, no session has a row, so none is
+            written.
         record_rendered: Whether to record the files written in the
             render cache. A date-filtered view written outside the
             project's own directory is not: the rows are keyed by file
@@ -5779,9 +5777,11 @@ def _generate_individual_session_files(
                     or not session_file_path.exists()
                 )
             else:
-                # Without a cache there is no source fingerprint for an existing
-                # session page; the renderer's version check alone misses appends.
-                # JSON tracks its own version field when a cache is present.
+                # Fallback: no cache, or a format that tracks its own
+                # freshness (JSON) rather than the shared version marker.
+                # Without a cache nothing records which source an existing
+                # page was rendered from, and its version marker says nothing
+                # about appended messages, so it is always rewritten.
                 should_regenerate_session = (
                     cache_manager is None
                     or renderer.is_outdated(session_file_path)
