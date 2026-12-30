@@ -1,7 +1,10 @@
 """Pytest configuration and shared fixtures."""
 
+import os
+import shutil
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generator, Optional
+from typing import TYPE_CHECKING, Any, Generator, Iterator, Optional
 
 import pytest
 
@@ -9,10 +12,22 @@ if TYPE_CHECKING:
     from _pytest.config import Config
     from claude_code_log.cache import CacheManager
 
+from test.host_env import scrub_host_settings
 from test.snapshot_serializers import (
     NormalisedHTMLSerializer,
     NormalisedMarkdownSerializer,
 )
+
+# ========== Host settings stay out of the run ==========
+# Before anything imports claude_code_log: some settings are read at import
+# time. Nothing imported above may import it. See test/host_env.py.
+_SCRUBBED_HOST_SETTINGS = scrub_host_settings()
+
+
+def pytest_report_header() -> Optional[str]:
+    if not _SCRUBBED_HOST_SETTINGS:
+        return None
+    return "host settings removed for the run: " + ", ".join(_SCRUBBED_HOST_SETTINGS)
 
 
 # ========== Guard: --snapshot-update must not run under xdist parallelism ==========
@@ -67,6 +82,50 @@ def pytest_configure(config: "Config") -> None:
         raise pytest.UsageError(message)
 
 
+# ========== Guard: tests leave test/test_data/ as they found it ==========
+# A test that converts a fixture in place writes its page, and the timeline's
+# assets/, beside the fixture, in the source tree. Copy the fixture into
+# tmp_path instead. The controller lists the tree before and after the run and
+# fails the run if anything appeared.
+
+_TEST_DATA_DIR = Path(__file__).parent / "test_data"
+_FIXTURE_TREE_KEY = pytest.StashKey[frozenset[str]]()
+
+
+def _fixture_tree() -> frozenset[str]:
+    return frozenset(
+        path.relative_to(_TEST_DATA_DIR).as_posix()
+        for path in _TEST_DATA_DIR.rglob("*")
+        if "__pycache__" not in path.parts
+    )
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    if not hasattr(session.config, "workerinput"):
+        session.config.stash[_FIXTURE_TREE_KEY] = _fixture_tree()
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    before = session.config.stash.get(_FIXTURE_TREE_KEY, None)
+    if before is None:
+        return
+    added = sorted(_fixture_tree() - before)
+    if not added:
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.ensure_newline()
+        reporter.write_line(
+            "test/test_data/ gained files during the run (a test wrote into "
+            "the fixture tree; copy the fixture into tmp_path instead): "
+            + ", ".join(added[:10])
+            + (" …" if len(added) > 10 else ""),
+            red=True,
+        )
+    if session.exitstatus == 0:
+        session.exitstatus = 1
+
+
 # ========== Collection cost control ==========
 # Browser test modules import `playwright` and TUI modules import `textual`
 # at module top level. pytest imports every test module during collection and
@@ -98,9 +157,10 @@ def pytest_ignore_collect(collection_path: Path, config: "Config") -> Optional[b
     # import, rename it to *_browser.py / test_tui_* so this hook catches it.
     name = collection_path.name
     if name.endswith("_browser.py"):
-        marker = "browser"
+        # What a test in such a module may carry: some run in other engines.
+        marker_sets = ({"browser"}, {"browser", "engines"})
     elif name == "test_tui.py" or name.startswith("test_tui_"):
-        marker = "tui"
+        marker_sets = ({"tui"},)
     else:
         return None
 
@@ -111,15 +171,30 @@ def pytest_ignore_collect(collection_path: Path, config: "Config") -> Optional[b
     except Exception:
         return None  # malformed expression: let pytest handle/report it
 
-    def has_marker(tag: str, /, **_kwargs: "str | int | bool | None") -> bool:
-        # Signature matches pytest's ExpressionMatcher protocol.
-        return tag == marker
+    def selects(markers: set[str]) -> bool:
+        def has_marker(tag: str, /, **_kwargs: "str | int | bool | None") -> bool:
+            # Signature matches pytest's ExpressionMatcher protocol.
+            return tag in markers
 
-    # If a test bearing only this marker could never be selected, the whole
-    # module is dead weight for this run -> skip importing it.
-    if not expr.evaluate(has_marker):
+        return expr.evaluate(has_marker)
+
+    # If no test bearing these markers could be selected, the whole module
+    # is dead weight for this run -> skip importing it.
+    if not any(selects(markers) for markers in marker_sets):
         return True
     return None
+
+
+@pytest.fixture(autouse=True)
+def _fresh_image_store() -> Any:
+    """Each test starts as a fresh process does: no image bytes held from
+    an earlier test's parse, and no earlier test's cache to read them from
+    (`image_store`)."""
+    from claude_code_log import image_store
+
+    image_store.reset()
+    yield
+    image_store.reset()
 
 
 # ========== Cache Test Fixtures ==========
@@ -159,6 +234,49 @@ def isolated_cache_manager(
     yield CacheManager(isolated_cache_dir, "1.0.0-test", db_path=isolated_db_path)
 
 
+def run_in_both_themes(*renderers: str) -> Any:
+    """An autouse fixture that runs every test in its module once per theme.
+
+    Assign it in a module (``theme = run_in_both_themes("convert_jsonl_to")``):
+    each name in *renderers* is rebound, for that module only, to the real
+    function with ``theme=`` given explicitly, as ``--theme`` passes it, so a
+    worker process the render spawns receives it as well. A call that passes
+    ``theme=`` itself still wins. The fixture's value is the theme, for tests
+    that want it.
+
+    For tests that compare two routes to the same output (memoized against
+    plain, streamed against whole, parallel against serial): that claim
+    holds in each theme, and the minimal theme takes paths of its own.
+    """
+    import functools
+
+    from claude_code_log.utils import THEMES
+
+    @pytest.fixture(autouse=True, params=THEMES)
+    def theme(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+        for name in renderers:
+            renderer = getattr(request.module, name)
+            monkeypatch.setattr(
+                request.module,
+                name,
+                functools.partial(renderer, theme=request.param),
+            )
+        return request.param
+
+    return theme
+
+
+@pytest.fixture
+def windows_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sharing-violation retry budget Windows gets, at a test's pace.
+
+    ``retry_on_sharing_violation`` tries once off Windows; tests that
+    simulate a refused replace (PermissionError) need its Windows budget.
+    """
+    monkeypatch.setattr("claude_code_log.utils._SHARING_RETRY_ATTEMPTS", 10)
+    monkeypatch.setattr("claude_code_log.utils._SHARING_RETRY_BACKOFF_S", 0.001)
+
+
 @pytest.fixture
 def test_data_dir() -> Path:
     """Return path to test data directory."""
@@ -189,11 +307,25 @@ def browser_context_args(browser_context_args):
 
 @pytest.fixture(scope="session")
 def browser_type_launch_args(browser_type_launch_args):
-    """Configure browser launch arguments."""
+    """Configure browser launch arguments.
+
+    RenderDocument is off. With it, Chromium gives a navigation a new
+    document host, and under load a ``file://`` page's localStorage write
+    can be lost across it: the reloaded or linked page reads the value from
+    before the write, and so does every other page from then on. With 8
+    busy cores, 16 of 30 reloads after the theme toggle lost the choice from
+    disk, none of 30 when served, and none of 30 from disk with the feature
+    off. ``test_minimal_pages_browser``'s from-disk theme tests failed this
+    way about one xdist run in three.
+    """
     return {
         **browser_type_launch_args,
         "headless": True,  # Set to False for debugging
         "slow_mo": 0,  # Add delay for debugging
+        "args": [
+            *browser_type_launch_args.get("args", []),
+            "--disable-features=RenderDocument",
+        ],
     }
 
 
@@ -205,6 +337,7 @@ def _browser_user_data_dir(worker_id):
     (It was introduced to keep vis-timeline cached from its CDN; the library
     is a local sidecar now, issue #278.)
     Each xdist worker gets its own subdirectory to avoid Chromium lock conflicts.
+    What pages stored in an earlier run is cleared (`clear_stored_page_data`).
     """
     # Use a fixed cache directory that persists across runs
     cache_base = Path(__file__).parent.parent / ".playwright_cache"
@@ -212,7 +345,50 @@ def _browser_user_data_dir(worker_id):
     # worker_id is "master" for non-xdist runs, or "gw0", "gw1", etc. for xdist
     worker_dir = cache_base / worker_id
     worker_dir.mkdir(parents=True, exist_ok=True)
+    clear_stored_page_data(worker_dir)
     return worker_dir
+
+
+#: What a Chromium profile keeps of the pages it opened, as against its
+#: HTTP cache.
+_STORED_PAGE_DATA = ("Local Storage", "Session Storage", "IndexedDB")
+
+
+def clear_stored_page_data(user_data_dir: Path) -> None:
+    """Delete the page storage an earlier run left in a browser profile.
+
+    The profile outlives the run, and every ``file://`` page shares one
+    ``localStorage``, so a choice stored by a test that was interrupted (a
+    theme, a branch mode, a fold depth) is read by the next run's tests on
+    the same worker. Seven minimal-theme tests failed that way, on one
+    worker of sixteen, until the profile was deleted.
+    """
+    for name in _STORED_PAGE_DATA:
+        shutil.rmtree(user_data_dir / "Default" / name, ignore_errors=True)
+
+
+#: Set where the engines must be there (CI's `engines` job), so that one
+#: that isn't fails the test instead of skipping it.
+REQUIRE_ENGINES_ENV = "REQUIRE_BROWSER_ENGINES"
+
+
+@contextmanager
+def launch_engine(playwright: Any, engine: str) -> Iterator[Any]:
+    """A browser of the ``engine`` named, for a test marked ``engines``.
+
+    Skips the test where the engine isn't installed, unless
+    ``REQUIRE_BROWSER_ENGINES`` is set.
+    """
+    try:
+        browser = getattr(playwright, engine).launch()
+    except Exception as exc:
+        if os.environ.get(REQUIRE_ENGINES_ENV):
+            raise
+        pytest.skip(f"{engine} not available: {exc}")
+    try:
+        yield browser
+    finally:
+        browser.close()
 
 
 @pytest.fixture(scope="session")

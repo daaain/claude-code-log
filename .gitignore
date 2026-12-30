@@ -180,7 +180,6 @@ cython_debug/
 .examples
 test_output
 .DS_Store
-test/test_data/*.html
 .claude-trace
 .specstory
 
@@ -199,11 +198,13 @@ test/test_data/real_projects/index.html
 # the two rules above, which predate that export mode. Use `git add -f` if an
 # image ever needs to be a real fixture.
 test/test_data/real_projects/*/images/
-# SQLite cache the CLI drops into a projects dir when run against test data
-claude-code-log-cache.db
+# SQLite cache the CLI drops into a projects dir when run against test data,
+# with the -wal / -shm files SQLite keeps beside it while it is open
+claude-code-log-cache.db*
 
 # >>> foldyard (managed) — do not edit inside this block >>>
 # Box/host-generated files foldyard writes beside foldyard.toml; never commit.
+.claude/worktrees/
 .devbox-ca/
 .devbox-claude/
 .devbox-codex/
@@ -213,3 +214,5 @@ claude-code-log-cache.db
 # <<< foldyard (managed) <<<
 # Demo video recordings (scripts/demos/record.py)
 /.demos/
+# A copy of your real transcripts to experiment on (`just clone-real-transcripts`)
+/.ccl-data/

@@ -420,7 +420,9 @@ body.theme-minimal {
 
 /* Error pill in the gutter (mockup: `error` pill under the time). A paired
    tool_result drops its gutter (layout.css); an error one keeps the role
-   label alone, as a pill, so the failure is visible in the gutter column. */
+   label alone, as a pill, so the failure is visible in the gutter column.
+   A result that is a row of its own (its call split off by other rows,
+   dag-split, or hidden, dag-alone) keeps its time over the pill too. */
 .theme-minimal #transcript .message.tool_result.error .mn-role,
 .theme-minimal #transcript .message.system-error .mn-role {
     margin-top: 1px;
@@ -462,7 +464,7 @@ body.theme-minimal {
 
 .theme-minimal
     #transcript
-    .message.tool_result.error:is(.pair_middle, .pair_last)
+    .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
     > .header
     > .header-info
     > :not(.mn-role) {
@@ -474,7 +476,7 @@ body.theme-minimal {
 @media (min-width: 641px) {
     .theme-minimal
         #transcript
-        .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split)
+        .message.tool_result.error:is(.pair_middle, .pair_last):not(.dag-split, .dag-alone)
         > .header
         > .header-info {
         padding-top: 1.85em;

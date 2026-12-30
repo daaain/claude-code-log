@@ -9,18 +9,42 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import zlib
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, get_args
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    get_args,
+)
 
 from packaging import version
 from pydantic import BaseModel
 
+from . import image_store
+from .cache_images import (
+    MERGE_BLOBS,
+    dump_entry,
+    load_blobs,
+    missing_blobs,
+    restore_images,
+    row_refs,
+    write_blobs,
+)
 from .factories import create_transcript_entry
 from .migrations.runner import (
     WAL_SIZE_LIMIT_BYTES,
+    SQLiteTooOldError,
     apply_write_pragmas,
     cache_busy_timeout,
     run_migrations,
@@ -42,6 +66,15 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _row_has_images(row: sqlite3.Row) -> bool:
+    """Whether a ``messages`` row read with its ``image_refs`` references any
+    image (a row read without the column references none it can restore)."""
+    try:
+        return bool(row["image_refs"])
+    except (IndexError, KeyError):
+        return False
 
 
 # ========== Data Models ==========
@@ -87,6 +120,11 @@ class CachedFileState(BaseModel):
     row_fingerprints: List[bytes] = []
 
 
+def _row_peak(row: sqlite3.Row) -> Optional[int]:
+    """A session row's ``peak_context_tokens`` (``None`` when unknown)."""
+    return row["peak_context_tokens"] if "peak_context_tokens" in row.keys() else None
+
+
 class SessionCacheData(BaseModel):
     """Cached session-level information."""
 
@@ -105,6 +143,12 @@ class SessionCacheData(BaseModel):
     total_output_tokens: int = 0
     total_cache_creation_tokens: int = 0
     total_cache_read_tokens: int = 0
+    # Migration 019: the largest context one main-thread turn sent (input +
+    # cache creation + cache read); the migration fills it for every
+    # session already cached. ``None`` is unknown — a session with no
+    # usage, or a provider (Codex) that reports only cumulative totals —
+    # and is not shown, never read as a zero.
+    peak_context_tokens: Optional[int] = None
     # Teammates feature — set when the session was active in a team.
     # First non-None ``teamName`` of any entry in the session.
     team_name: Optional[str] = None
@@ -296,6 +340,17 @@ def _combined_link_stale(cached: Optional[int], desired: Optional[bool]) -> bool
     if cached is None or desired is None:
         return False
     return bool(cached) != desired
+
+
+def _is_bare_page_name(name: object) -> bool:
+    """True for a combined page's own file name (``combined_transcripts*.html``)."""
+    return (
+        isinstance(name, str)
+        and name.startswith("combined_transcripts")
+        and "/" not in name
+        and "\\" not in name
+        and name.endswith((".html", ".md"))
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -551,7 +606,10 @@ def _fingerprints_match(cached: str, current: str) -> bool:
 # its name. Bump it and every cached blob is re-parsed once. Leave it alone
 # for field additions/removals/renames — those move the digest by
 # themselves, which is the point.
-_CONTENT_SCHEMA_SALT = "1"
+# 2: Read results drop toolUseResult.file.base64.
+# 3: Images in image_blobs.
+# 4: Reparse Remote Control entries previously skipped without a version (#431).
+_CONTENT_SCHEMA_SALT = "4"
 
 
 def _nested_models(annotation: object) -> Generator[type[BaseModel], None, None]:
@@ -779,13 +837,64 @@ def discard_database_files(db_path: Path) -> bool:
 
 
 # Process-level memo of cache DBs whose migrations have already been
-# checked. CacheManager is constructed per project (the TUI project
-# selector builds one per table row, on every resize), so without the
-# memo every instance re-pays the migration check: a connection plus
-# version-table and migration-directory reads, ~2ms each (issue #12).
-# The exists() guard in _init_database covers --clear-cache deleting
-# the DB file mid-process.
-_migrated_db_paths: set[str] = set()
+# checked: path -> the identity (device, inode) of the file they ran on.
+# CacheManager is constructed per project (the TUI project selector builds
+# one per table row, on every resize), so without the memo every instance
+# re-pays the migration check: a connection plus version-table and
+# migration-directory reads, ~2ms each (issue #12).
+#
+# A long-running process (`watch`, `serve --watch`) can outlive its cache
+# file, deleted by another process's --clear-cache. Its next pass used to
+# open the connection lease with a plain read-write connect, which
+# recreated the file empty before any manager looked, and the memo then
+# vouched for a file with no tables. So no connection but the migration
+# runner's ever creates the file (`connect_existing_cache`), the lease and
+# CacheManager check the memo before they open (`_open_connection(...,
+# migrate=True)`), and the memo is keyed on the file's identity as well
+# as its path.
+_migrated_db_paths: Dict[str, Tuple[int, int]] = {}
+
+
+def _file_identity(db_path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def connect_existing_cache(db_path: Path) -> sqlite3.Connection:
+    """A read-write connection to ``db_path``, which must exist.
+
+    ``mode=rw``: a plain connect creates a missing file, empty, and only
+    the migration runner may create the cache (see `_migrated_db_paths`).
+    Raises ``sqlite3.OperationalError`` when the file is missing. as_uri()
+    percent-encodes the (absolute) path, so URI mode is safe for paths with
+    spaces or query-ish characters.
+    """
+    return sqlite3.connect(
+        db_path.resolve().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=cache_busy_timeout(),
+    )
+
+
+def ensure_cache_schema(db_path: Path) -> None:
+    """Run the migrations on ``db_path`` unless this process already ran
+    them on this very file. Creates the database if it is missing."""
+    key = str(db_path)
+    identity = _file_identity(db_path)
+    if identity is not None and _migrated_db_paths.get(key) == identity:
+        return
+    run_migrations(db_path)
+    migrated = _file_identity(db_path)
+    if migrated is not None:
+        _migrated_db_paths[key] = migrated
+
+
+def forget_cache_schema(db_path: Path) -> None:
+    """Drop ``db_path`` from the memo, so its next open checks migrations."""
+    _migrated_db_paths.pop(str(db_path), None)
 
 
 # ========== Connection lifecycle ==========
@@ -813,6 +922,26 @@ _migrated_db_paths: set[str] = set()
 # Connections currently inside a `write_transaction`, by id (sqlite3
 # connections take no attributes). Thread-bound like the connections.
 _open_write_transactions = threading.local()
+# Per connection id: the images its open transaction stores, released
+# from memory (`image_store.release`) once it commits.
+_images_on_commit = threading.local()
+
+
+def _release_images_on_commit(conn: sqlite3.Connection, digests: Set[str]) -> None:
+    """Let go of these held images once ``conn``'s transaction commits:
+    from then on they are read back from the cache."""
+    if not digests:
+        return
+    pending: Dict[int, Set[str]] = getattr(_images_on_commit, "by_conn", None) or {}
+    _images_on_commit.by_conn = pending
+    pending.setdefault(id(conn), set()).update(digests)
+
+
+def _images_committed(conn: sqlite3.Connection, committed: bool) -> None:
+    pending: Dict[int, Set[str]] = getattr(_images_on_commit, "by_conn", None) or {}
+    digests = pending.pop(id(conn), None)
+    if digests and committed:
+        image_store.release(digests)
 
 
 @contextmanager
@@ -842,12 +971,18 @@ def write_transaction(conn: sqlite3.Connection) -> Generator[None, None, None]:
         yield
         return
     if conn.in_transaction:
-        yield
+        try:
+            yield
+        except BaseException:
+            _images_committed(conn, False)
+            raise
         conn.commit()
+        _images_committed(conn, True)
         return
     with write_turn():
         conn.execute("BEGIN IMMEDIATE")
         open_ids.add(id(conn))
+        committed = False
         try:
             yield
         except BaseException:
@@ -856,8 +991,10 @@ def write_transaction(conn: sqlite3.Connection) -> Generator[None, None, None]:
             raise
         else:
             conn.commit()
+            committed = True
         finally:
             open_ids.discard(id(conn))
+            _images_committed(conn, committed)
 
 
 def _configure_connection(conn: sqlite3.Connection, *, read_only: bool) -> None:
@@ -879,6 +1016,7 @@ def _open_connection(
     *,
     read_only: bool,
     configure: Callable[[sqlite3.Connection], None],
+    migrate: bool = False,
 ) -> sqlite3.Connection:
     """Open a connection and run ``configure`` on it, closing it if that fails.
 
@@ -888,6 +1026,13 @@ def _open_connection(
     careful to avoid (Windows WinError 32). ``configure`` is a parameter
     rather than a fixed call so an instance can route through its own
     (patchable) ``_configure_connection`` hook.
+
+    A read-write open never creates the database. With ``migrate`` (the
+    connection lease, CacheManager) it first makes sure the file exists
+    with its schema (`ensure_cache_schema`); without (the best-effort WAL
+    and compaction helpers) a missing file is an ``sqlite3.Error`` like any
+    other, and no migration runs, so they keep working where the cache
+    can't (an SQLite too old for it, under ``serve --no-convert``).
     """
     if read_only:
         # as_uri() percent-encodes the (absolute) path, so URI mode is
@@ -897,8 +1042,17 @@ def _open_connection(
             uri=True,
             timeout=cache_busy_timeout(),
         )
+    elif migrate:
+        ensure_cache_schema(db_path)
+        try:
+            conn = connect_existing_cache(db_path)
+        except sqlite3.OperationalError:
+            # Deleted between the check and the open: build it again.
+            forget_cache_schema(db_path)
+            ensure_cache_schema(db_path)
+            conn = connect_existing_cache(db_path)
     else:
-        conn = sqlite3.connect(db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(db_path)
     try:
         configure(conn)
     except BaseException:
@@ -966,8 +1120,12 @@ def connection_lease(
             db_path,
             read_only=read_only,
             configure=functools.partial(_configure_connection, read_only=read_only),
+            migrate=True,
         )
-    except sqlite3.DatabaseError:
+    except (sqlite3.DatabaseError, SQLiteTooOldError):
+        # No lease; the pass's own cache opens then fail the same way and
+        # each project converts without a cache. An SQLite lacking JSON1
+        # passes the CLI's version check and only fails at the migrations.
         yield
         return
     leases[key] = conn
@@ -1028,6 +1186,122 @@ def checkpoint_wal(
         finally:
             conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
         return (int(row[0]), int(row[1]), int(row[2]))
+    except sqlite3.Error:
+        return None
+    finally:
+        if leased is None:
+            conn.close()
+
+
+def sweep_image_blobs(
+    db_path: Path, *, grace_seconds: Optional[float] = None
+) -> Optional[int]:
+    """Delete the cached images no row has referenced for a while.
+
+    Blobs outlive their rows when a file is rewritten, re-parsed or
+    deleted. Run at the end of an all-projects pass, under the pass lock,
+    so two sweeps never race (`cache_images.sweep_blobs`): a blob no row
+    references is marked, one referenced again is unmarked, and one marked
+    for longer than ``grace_seconds`` (an hour) is deleted. The grace period
+    covers a reader that read rows and has yet to read their blobs; a
+    writer needs none, since a blob is written in the transaction of the
+    rows that reference it. Returns the number deleted, or None when the
+    database was missing, busy or unreadable. Never raises.
+    """
+    from .cache_images import SWEEP_GRACE_SECONDS, sweep_blobs
+
+    if not db_path.exists():
+        return None
+    grace = SWEEP_GRACE_SECONDS if grace_seconds is None else grace_seconds
+    leased = _thread_leases().get((str(db_path), False))
+    try:
+        conn = leased or _open_connection(
+            db_path,
+            read_only=False,
+            configure=functools.partial(_configure_connection, read_only=False),
+        )
+    except sqlite3.Error:
+        return None
+    try:
+        if conn.in_transaction:
+            return None
+        with write_transaction(conn):
+            return sweep_blobs(conn, time.time(), grace)
+    except sqlite3.Error:
+        return None
+    finally:
+        if leased is None:
+            conn.close()
+
+
+# A pass compacts the cache when at least this share of it, and this many
+# bytes, are free pages. Free pages are reused by later writes, so most
+# runs leave few; a re-parse after a schema change (a content-schema salt
+# bump, say) frees a lot at once and nothing hands it back to the disk.
+_COMPACT_MIN_FREE_FRACTION = 0.2
+_COMPACT_MIN_FREE_BYTES = 64 * 1024 * 1024
+_COMPACT_BUSY_TIMEOUT_MS = 5000
+
+
+def compact_cache(
+    db_path: Path,
+    *,
+    min_free_fraction: float = _COMPACT_MIN_FREE_FRACTION,
+    min_free_bytes: int = _COMPACT_MIN_FREE_BYTES,
+) -> Optional[int]:
+    """``VACUUM`` the cache when enough of it is free pages.
+
+    SQLite never shrinks a database file on its own: pages a write frees
+    stay in the file for later writes to reuse. After #416's re-parse a
+    real 5.57GB cache held about 1.4GB it no longer needed. Run at the end
+    of a pass, after the search index catch-up and before the WAL
+    checkpoint (``VACUUM`` writes the whole database through the WAL in WAL
+    mode; the checkpoint then truncates it).
+
+    Returns the bytes the file shrank by, or None when it was not sparse
+    enough, or the database was missing, busy (another process reading or
+    writing: the next pass tries again) or unreadable. Never raises.
+    ``CLAUDE_CODE_LOG_CACHE_COMPACT=0`` switches it off.
+    """
+    if os.environ.get("CLAUDE_CODE_LOG_CACHE_COMPACT", "").strip().lower() in (
+        "0",
+        "off",
+        "no",
+        "false",
+    ):
+        return None
+    if not db_path.exists():
+        return None
+    leased = _thread_leases().get((str(db_path), False))
+    try:
+        conn = leased or _open_connection(
+            db_path,
+            read_only=False,
+            configure=functools.partial(_configure_connection, read_only=False),
+        )
+    except sqlite3.Error:
+        return None
+    try:
+        if conn.in_transaction:
+            return None
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        free_pages = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        free_bytes = free_pages * page_size
+        if (
+            page_count == 0
+            or free_bytes < min_free_bytes
+            or free_pages < page_count * min_free_fraction
+        ):
+            return None
+        previous = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout = {int(_COMPACT_BUSY_TIMEOUT_MS)}")
+        try:
+            conn.execute("VACUUM")
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
+        after = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        return max(0, (page_count - after) * page_size)
     except sqlite3.Error:
         return None
     finally:
@@ -1137,8 +1411,9 @@ _INSERT_MESSAGE = (
 _UPSERT_CACHED_FILE = """
     INSERT INTO cached_files
     (project_id, file_name, file_path, source_mtime, source_size,
-     cached_mtime, message_count, subagents_fingerprint, content_version)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     cached_mtime, message_count, subagents_fingerprint, content_version,
+     image_bytes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_id, file_name) DO UPDATE SET
         file_path = excluded.file_path,
         source_mtime = excluded.source_mtime,
@@ -1146,14 +1421,16 @@ _UPSERT_CACHED_FILE = """
         cached_mtime = excluded.cached_mtime,
         message_count = excluded.message_count,
         subagents_fingerprint = excluded.subagents_fingerprint,
-        content_version = excluded.content_version
+        content_version = excluded.content_version,
+        image_bytes = excluded.image_bytes
 """
 
 # The same columns on a file whose id is known (an append).
 _UPDATE_CACHED_FILE = """
     UPDATE cached_files
     SET file_path = ?, source_mtime = ?, source_size = ?, cached_mtime = ?,
-        message_count = ?, subagents_fingerprint = ?, content_version = ?
+        message_count = ?, subagents_fingerprint = ?, content_version = ?,
+        image_bytes = ?
     WHERE id = ?
 """
 
@@ -1249,7 +1526,8 @@ class _PendingRefresh:
         self.records = records
         self.deferred: List[Callable[[sqlite3.Connection], None]] = []
         self.appends: Dict[
-            str, Tuple[Path, List[TranscriptEntry], Optional[str], os.stat_result]
+            str,
+            Tuple[Path, List[TranscriptEntry], Optional[str], os.stat_result, int],
         ] = {}
 
 
@@ -1312,6 +1590,10 @@ class CacheManager:
         self._refresh: Optional[_PendingRefresh] = None
         self._cold: Optional[_ColdBuild] = None
 
+        # Images not held in memory are read back from here (render
+        # workers' read-only instances included).
+        image_store.register_cache(self.db_path)
+
         self._project_id: Optional[int] = None
         if read_only:
             # Migrations and the project-row upsert both write; a reader
@@ -1338,6 +1620,7 @@ class CacheManager:
             self.db_path,
             read_only=self._read_only,
             configure=self._configure_connection,
+            migrate=True,
         )
 
     def _leased_connection(self) -> Optional[sqlite3.Connection]:
@@ -1499,6 +1782,8 @@ class CacheManager:
                         self._refresh = None
                         self._drop_overlay(conn)
                     self._merge_refresh(conn, pending)
+                    # Committed: the spooled images are the cache's now.
+                    image_store.release(pending.spool.image_digests)
                 finally:
                     self._detach_spool(conn, pending.spool)
             finally:
@@ -1531,6 +1816,7 @@ class CacheManager:
             return
         conn.execute("DROP VIEW IF EXISTS temp.messages")
         conn.execute("DROP VIEW IF EXISTS temp.cached_files")
+        conn.execute("DROP VIEW IF EXISTS temp.image_blobs")
         attached = {row[1] for row in conn.execute("PRAGMA database_list")}
         if "spool" in attached:
             conn.execute("DETACH DATABASE spool")
@@ -1604,10 +1890,19 @@ class CacheManager:
                 FROM spool.messages s JOIN spool.files f ON f.id = s.file_id {known}"""
         )
 
+        # The spooled rows' images are in the spool until the merge.
+        conn.execute(
+            """CREATE TEMP VIEW image_blobs AS
+                SELECT digest, media_type, data, orphaned_at FROM main.image_blobs
+                UNION ALL
+                SELECT digest, media_type, data, NULL FROM spool.image_blobs"""
+        )
+
     @staticmethod
     def _drop_overlay(conn: sqlite3.Connection) -> None:
         conn.execute("DROP VIEW IF EXISTS temp.messages")
         conn.execute("DROP VIEW IF EXISTS temp.cached_files")
+        conn.execute("DROP VIEW IF EXISTS temp.image_blobs")
 
     def _merge_refresh(
         self, conn: sqlite3.Connection, pending: _PendingRefresh
@@ -1862,6 +2157,7 @@ class CacheManager:
             spooled.message_count,
             spooled.subagents_fingerprint,
             spooled.content_version,
+            spooled.image_bytes,
         )
         if spooled.mode == "append":
             row = conn.execute(
@@ -1875,6 +2171,7 @@ class CacheManager:
                 ).fetchone()["n"]
                 if count == spooled.expected_existing:
                     conn.execute(_UPDATE_CACHED_FILE, (*record[2:], file_id))
+                    conn.execute(MERGE_BLOBS, (spooled.id,))
                     conn.execute(
                         _MERGE_MESSAGES, (self._project_id, file_id, spooled.id)
                     )
@@ -1883,17 +2180,18 @@ class CacheManager:
             # process rewrote the file's rows since the parse): rewrite
             # the file whole from the parse, under the lock, as the
             # direct path's refused append falls back to a full save.
-            jsonl_path, entries, subagents_fp, source_stat = pending.appends[
-                spooled.file_name
-            ]
+            jsonl_path, entries, subagents_fp, source_stat, image_bytes = (
+                pending.appends[spooled.file_name]
+            )
             rows = [self._serialize_entry(entry, 0) for entry in entries]
             return self._replace_file_rows(
-                conn, jsonl_path, rows, source_stat, subagents_fp
+                conn, jsonl_path, rows, source_stat, subagents_fp, image_bytes
             )
 
         conn.execute(_UPSERT_CACHED_FILE, record)
         file_id = self._file_id_under_lock(conn, spooled.file_name)
         conn.execute("DELETE FROM messages WHERE file_id = ?", (file_id,))
+        conn.execute(MERGE_BLOBS, (spooled.id,))
         conn.execute(_MERGE_MESSAGES, (self._project_id, file_id, spooled.id))
         return file_id
 
@@ -1948,11 +2246,7 @@ class CacheManager:
 
     def _init_database(self) -> None:
         """Create schema if needed using migration runner."""
-        key = str(self.db_path)
-        if key in _migrated_db_paths and self.db_path.exists():
-            return
-        run_migrations(self.db_path)
-        _migrated_db_paths.add(key)
+        ensure_cache_schema(self.db_path)
 
     def _rebuild_corrupt_database(self, exc: sqlite3.DatabaseError) -> None:
         """Delete an unreadable cache database and build a fresh one.
@@ -1988,7 +2282,7 @@ class CacheManager:
             raise exc
         # The memo records "migrations already checked for this path", which
         # the file we just deleted is no longer evidence of.
-        _migrated_db_paths.discard(str(self.db_path))
+        forget_cache_schema(self.db_path)
         print("  Deleted it and rebuilding from scratch (this run will be slower).")
         self._init_database()
         self._ensure_project_exists()
@@ -2146,11 +2440,14 @@ class CacheManager:
             "_leaf_uuid": None,
             "_level": None,
             "_operation": None,
-            "content": zlib.compress(
-                json.dumps(entry.model_dump(), separators=(",", ":")).encode("utf-8"),
-                CONTENT_COMPRESSION_LEVEL,
-            ),
         }
+        # Images go to `image_blobs`, once each; the row keeps a reference
+        # (`cache_images`). The blobs ride along with the row until it is
+        # written, in the same transaction.
+        text, image_refs, image_blobs = dump_entry(entry.model_dump())
+        base["content"] = zlib.compress(text.encode("utf-8"), CONTENT_COMPRESSION_LEVEL)
+        base["image_refs"] = json.dumps(image_refs) if image_refs else None
+        base["_image_blobs"] = image_blobs
 
         # Extract flattened usage for assistant messages
         if isinstance(entry, AssistantTranscriptEntry):
@@ -2182,9 +2479,29 @@ class CacheManager:
         return base
 
     def _deserialize_entry(self, row: sqlite3.Row) -> TranscriptEntry:
-        """Convert SQLite row back to TranscriptEntry."""
+        """Convert SQLite row back to TranscriptEntry. Its images stay
+        references, read from the cache where one is written out
+        (`image_store`)."""
         content_dict = json.loads(zlib.decompress(row["content"]).decode("utf-8"))
         return create_transcript_entry(content_dict)
+
+    @staticmethod
+    def _row_digests(rows: Sequence[sqlite3.Row]) -> List[str]:
+        """The image digests ``rows`` reference."""
+        return [
+            digest
+            for row in rows
+            if _row_has_images(row)
+            for digest in row_refs(row["image_refs"])
+        ]
+
+    @classmethod
+    def _row_blobs(
+        cls, conn: sqlite3.Connection, rows: Sequence[sqlite3.Row]
+    ) -> Dict[str, Tuple[str, bytes]]:
+        """The image blobs ``rows`` reference, in one lookup on ``conn``."""
+        digests = cls._row_digests(rows)
+        return load_blobs(conn, digests) if digests else {}
 
     def _get_file_id(self, jsonl_path: Path) -> Optional[int]:
         """Get the file ID for a JSONL file."""
@@ -2287,14 +2604,25 @@ class CacheManager:
 
         if row is None or row["content_version"] != content_schema_version():
             return None
-        return self._entries_for_file(row["id"], from_date, to_date)
+        # The render may not parse the file again (it may have grown past
+        # the refresh), so an image gone from the cache is a placeholder.
+        return self._entries_for_file(
+            row["id"], from_date, to_date, missing_images_ok=True
+        )
 
     def _entries_for_file(
-        self, file_id: int, from_date: Optional[str], to_date: Optional[str]
-    ) -> List[TranscriptEntry]:
+        self,
+        file_id: int,
+        from_date: Optional[str],
+        to_date: Optional[str],
+        *,
+        missing_images_ok: bool = False,
+    ) -> Optional[List[TranscriptEntry]]:
         """A cached file's entries, in timestamp order, within the window if
-        one is given."""
-        sql = "SELECT content FROM messages WHERE file_id = ?"
+        one is given. When one of its images has left the cache: None (the
+        file reads as not cached, and is parsed again), or, with
+        ``missing_images_ok``, the entries with that image as a placeholder."""
+        sql = "SELECT content, image_refs FROM messages WHERE file_id = ?"
         params: List[Any] = [file_id]
 
         if from_date or to_date:
@@ -2321,7 +2649,21 @@ class CacheManager:
 
         with self._get_connection() as conn:
             rows = conn.execute(sql, params).fetchall()
+            digests = self._row_digests(rows)
+            missing: Set[str] = set()
+            if digests and not missing_images_ok:
+                missing = missing_blobs(conn, digests)
 
+        if missing:
+            # The sweep deletes only blobs no row has referenced for an
+            # hour, so this takes a reader that held these rows that long.
+            # The file reads as not cached, and is parsed again.
+            logger.warning(
+                "cached image %s of file id %s is gone; reading the file again",
+                sorted(missing)[0],
+                file_id,
+            )
+            return None
         return [self._deserialize_entry(row) for row in rows]
 
     def save_cached_entries(
@@ -2330,8 +2672,13 @@ class CacheManager:
         entries: List[TranscriptEntry],
         subagents_fp: Optional[str] = None,
         source_stat: Optional[os.stat_result] = None,
+        image_bytes: int = 0,
     ) -> None:
         """Save parsed transcript entries to cache.
+
+        ``image_bytes`` is how much of the file's own text the parse did
+        not keep in memory (`image_store.take_images`), recorded for the
+        memory checks (`resident_transcript_bytes`).
 
         ``subagents_fp`` is the sidecar fingerprint AS OF THE PARSE —
         callers that scanned sidecars should pass the value captured
@@ -2367,7 +2714,9 @@ class CacheManager:
             # Spooled: the merge at the scope's end writes it, in one
             # transaction with everything else the refresh produced.
             self._refresh.spool.add(
-                self._file_record(jsonl_path, source_stat, len(entries), subagents_fp),
+                self._file_record(
+                    jsonl_path, source_stat, len(entries), subagents_fp, image_bytes
+                ),
                 serialized_entries,
                 mode="replace",
             )
@@ -2375,7 +2724,12 @@ class CacheManager:
 
         with self._get_connection() as conn, write_transaction(conn):
             file_id = self._replace_file_rows(
-                conn, jsonl_path, serialized_entries, source_stat, subagents_fp
+                conn,
+                jsonl_path,
+                serialized_entries,
+                source_stat,
+                subagents_fp,
+                image_bytes,
             )
             if self._cold is not None:
                 self._cold.written[jsonl_path.name] = self._file_record_identity(
@@ -2409,6 +2763,7 @@ class CacheManager:
         source_stat: os.stat_result,
         message_count: int,
         subagents_fp: Optional[str],
+        image_bytes: int = 0,
     ) -> Dict[str, Any]:
         """A file's ``cached_files`` columns as of a parse, by name."""
         return {
@@ -2420,6 +2775,7 @@ class CacheManager:
             "message_count": message_count,
             "subagents_fingerprint": subagents_fp,
             "content_version": content_schema_version(),
+            "image_bytes": image_bytes,
         }
 
     def _file_id_under_lock(self, conn: sqlite3.Connection, file_name: str) -> int:
@@ -2437,11 +2793,12 @@ class CacheManager:
         serialized_entries: List[Dict[str, Any]],
         source_stat: os.stat_result,
         subagents_fp: Optional[str],
+        image_bytes: int = 0,
     ) -> int:
         """Write a file's record and its whole row set, under the caller's
         write lock; returns the file id."""
         record = self._file_record(
-            jsonl_path, source_stat, len(serialized_entries), subagents_fp
+            jsonl_path, source_stat, len(serialized_entries), subagents_fp, image_bytes
         )
         conn.execute(
             _UPSERT_CACHED_FILE,
@@ -2455,12 +2812,14 @@ class CacheManager:
                 record["message_count"],
                 record["subagents_fingerprint"],
                 record["content_version"],
+                record["image_bytes"],
             ),
         )
         file_id = self._file_id_under_lock(conn, jsonl_path.name)
         conn.execute("DELETE FROM messages WHERE file_id = ?", (file_id,))
         for serialized in serialized_entries:
             serialized["file_id"] = file_id
+        _release_images_on_commit(conn, write_blobs(conn, serialized_entries))
         conn.executemany(_INSERT_MESSAGE, serialized_entries)
         return file_id
 
@@ -2471,6 +2830,7 @@ class CacheManager:
         appended: List[TranscriptEntry],
         subagents_fp: Optional[str] = None,
         source_stat: Optional[os.stat_result] = None,
+        image_bytes: int = 0,
     ) -> bool:
         """Insert only ``appended``, leaving the file's existing rows in place.
 
@@ -2517,7 +2877,7 @@ class CacheManager:
                 return False
             self._refresh.spool.add(
                 self._file_record(
-                    jsonl_path, source_stat, len(all_entries), subagents_fp
+                    jsonl_path, source_stat, len(all_entries), subagents_fp, image_bytes
                 ),
                 appended_rows,
                 mode="append",
@@ -2528,6 +2888,7 @@ class CacheManager:
                 all_entries,
                 subagents_fp,
                 source_stat,
+                image_bytes,
             )
             return True
 
@@ -2549,6 +2910,7 @@ class CacheManager:
                 expected_existing,
                 source_stat,
                 subagents_fp,
+                image_bytes,
             )
             if appended_ok and self._cold is not None:
                 self._cold.written[jsonl_path.name] = self._file_record_identity(
@@ -2565,6 +2927,7 @@ class CacheManager:
         expected_existing: int,
         source_stat: os.stat_result,
         subagents_fp: Optional[str],
+        image_bytes: int = 0,
     ) -> bool:
         """The checked append itself, run under the caller's write lock.
 
@@ -2586,7 +2949,7 @@ class CacheManager:
             return False
 
         record = self._file_record(
-            jsonl_path, source_stat, len(all_entries), subagents_fp
+            jsonl_path, source_stat, len(all_entries), subagents_fp, image_bytes
         )
         conn.execute(
             _UPDATE_CACHED_FILE,
@@ -2598,9 +2961,11 @@ class CacheManager:
                 record["message_count"],
                 record["subagents_fingerprint"],
                 record["content_version"],
+                record["image_bytes"],
                 file_id,
             ),
         )
+        _release_images_on_commit(conn, write_blobs(conn, appended_rows))
         conn.executemany(
             _INSERT_MESSAGE, [{**row, "file_id": file_id} for row in appended_rows]
         )
@@ -2636,8 +3001,9 @@ class CacheManager:
                         message_count, first_user_message, cwd,
                         total_input_tokens, total_output_tokens,
                         total_cache_creation_tokens, total_cache_read_tokens,
-                        team_name, ai_title, hidden, residual_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        team_name, ai_title, hidden, residual_count,
+                        peak_context_tokens
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(project_id, session_id) DO UPDATE SET
                         summary = excluded.summary,
                         first_timestamp = excluded.first_timestamp,
@@ -2652,7 +3018,8 @@ class CacheManager:
                         team_name = excluded.team_name,
                         ai_title = excluded.ai_title,
                         hidden = excluded.hidden,
-                        residual_count = excluded.residual_count
+                        residual_count = excluded.residual_count,
+                        peak_context_tokens = excluded.peak_context_tokens
                     """,
                     (
                         self._project_id,
@@ -2675,6 +3042,7 @@ class CacheManager:
                         scrub_surrogates(data.ai_title),
                         1 if data.hidden else 0,
                         data.residual_count or 0,
+                        data.peak_context_tokens,
                     ),
                 )
 
@@ -2851,7 +3219,9 @@ class CacheManager:
             parents=parents, junctions=junctions, dedup_winners=dedup_winners
         )
 
-    def get_session_file_map(self) -> Dict[str, set[str]]:
+    def get_session_file_map(
+        self, session_ids: Optional[Iterable[str]] = None
+    ) -> Dict[str, set[str]]:
         """``{session_id: {file_name, ...}}`` from the cached messages table.
 
         Which source files hold each session's entries. Usually 1:1 with
@@ -2864,19 +3234,36 @@ class CacheManager:
         Entries with a NULL session_id (summaries) are skipped; agent
         file rows are included and it is the caller's business to know
         that ``agent-*`` files load via trunk-file recursion.
+
+        ``session_ids`` limits the map to those sessions. Every caller in
+        a conversion asks about a handful (the stale ones, a refresh's
+        closure), and the whole map walks every row in the project: on a
+        93k-row project 9 ms, and 33 ms through a refresh scope's
+        overlay, against 0.6 ms for three sessions by
+        ``idx_messages_project_session_ts``.
         """
         if self._project_id is None:
             return {}
 
         result: Dict[str, set[str]] = {}
-        with self._get_connection() as conn:
-            for row in conn.execute(
-                """SELECT DISTINCT m.session_id, cf.file_name
+        query = """SELECT DISTINCT m.session_id, cf.file_name
                    FROM messages m JOIN cached_files cf ON m.file_id = cf.id
-                   WHERE m.project_id = ? AND m.session_id IS NOT NULL""",
-                (self._project_id,),
-            ):
-                result.setdefault(row["session_id"], set()).add(row["file_name"])
+                   WHERE m.project_id = ? AND m.session_id {}"""
+        if session_ids is None:
+            batches = [(query.format("IS NOT NULL"), ())]
+        else:
+            wanted = sorted(set(session_ids))
+            batches = [
+                (query.format(f"IN ({','.join('?' * len(chunk))})"), tuple(chunk))
+                for chunk in (
+                    wanted[i : i + self._IN_CHUNK]
+                    for i in range(0, len(wanted), self._IN_CHUNK)
+                )
+            ]
+        with self._get_connection() as conn:
+            for sql, args in batches:
+                for row in conn.execute(sql, (self._project_id, *args)):
+                    result.setdefault(row["session_id"], set()).add(row["file_name"])
         return result
 
     # ----- Incremental cache refresh queries (stage 4) -----------------
@@ -2901,6 +3288,25 @@ class CacheManager:
                     (self._project_id,),
                 )
             }
+
+    def image_bytes_by_file(self) -> Dict[str, int]:
+        """Per cached file of the project, how much of its text its parse
+        did not keep in memory (images, `image_store.take_images`); files
+        recorded before migration 018, or with no image, are left out."""
+        if self._project_id is None:
+            return {}
+        try:
+            with self._get_connection() as conn:
+                return {
+                    row["file_name"]: int(row["image_bytes"])
+                    for row in conn.execute(
+                        "SELECT file_name, image_bytes FROM cached_files"
+                        " WHERE project_id = ? AND image_bytes > 0",
+                        (self._project_id,),
+                    )
+                }
+        except sqlite3.Error:
+            return {}
 
     def get_file_states(self, file_names: List[str]) -> Dict[str, CachedFileState]:
         """Identity-relevant cached state per file (see CachedFileState).
@@ -2945,9 +3351,13 @@ class CacheManager:
                         ORDER BY file_id, id""",
                     chunk_ids,
                 ):
-                    state = result.setdefault(
-                        names_by_id[row["file_id"]], CachedFileState()
-                    )
+                    # Not `setdefault(name, CachedFileState())`: its default
+                    # is built for every row, and a CachedFileState deep-
+                    # copies eight mutable defaults on construction.
+                    name = names_by_id[row["file_id"]]
+                    state = result.get(name)
+                    if state is None:
+                        state = result[name] = CachedFileState()
                     state.row_fingerprints.append(
                         hashlib.sha256(bytes(row["content"])).digest()
                     )
@@ -2976,7 +3386,8 @@ class CacheManager:
             # name resolution above already enumerated exactly those
             # files, so no second query is needed.
             for name in names_by_id.values():
-                result.setdefault(name, CachedFileState())
+                if name not in result:
+                    result[name] = CachedFileState()
         return result
 
     def get_parent_uuid_dependents(self, uuids: List[str]) -> Dict[str, set[str]]:
@@ -3143,6 +3554,7 @@ class CacheManager:
                     total_output_tokens=row["total_output_tokens"],
                     total_cache_creation_tokens=row["total_cache_creation_tokens"],
                     total_cache_read_tokens=row["total_cache_read_tokens"],
+                    peak_context_tokens=_row_peak(row),
                     team_name=row["team_name"] if "team_name" in row.keys() else None,
                     hidden=bool(row["hidden"]),
                     residual_count=row["residual_count"],
@@ -3240,6 +3652,29 @@ class CacheManager:
             )
 
         self._write_or_defer(write, sidecar=True)
+
+    def has_activity_entries(self) -> bool:
+        """Whether any cached entry of this project is a user, assistant or
+        queue-operation entry (``utils.ACTIVITY_ENTRY_TYPES``): the
+        incremental refresh's test for a project whose last activity falls
+        back to its newest entry, which it leaves to the full refresh. Scans
+        only this project's rows (its ``project_id`` index) and stops at the
+        first match, so it is instant for any project with conversation in
+        it. By type alone: a compaction's summary counts, which
+        ``utils.is_activity_entry`` excludes, but a summary never comes
+        without the conversation it summarises."""
+        if self._project_id is None:
+            return False
+        from .utils import ACTIVITY_ENTRY_TYPES
+
+        placeholders = ",".join("?" for _ in ACTIVITY_ENTRY_TYPES)
+        with self._get_connection() as conn:
+            row = conn.execute(
+                f"SELECT 1 FROM messages WHERE project_id = ?"
+                f" AND type IN ({placeholders}) LIMIT 1",
+                (self._project_id, *sorted(ACTIVITY_ENTRY_TYPES)),
+            ).fetchone()
+        return row is not None
 
     def get_working_directories(self) -> List[str]:
         """Get list of working directories associated with this project.
@@ -3410,6 +3845,7 @@ class CacheManager:
                     total_output_tokens=row["total_output_tokens"],
                     total_cache_creation_tokens=row["total_cache_creation_tokens"],
                     total_cache_read_tokens=row["total_cache_read_tokens"],
+                    peak_context_tokens=_row_peak(row),
                     team_name=row["team_name"] if "team_name" in row.keys() else None,
                 )
 
@@ -3471,6 +3907,12 @@ class CacheManager:
             # from them, and nothing about the source files changes to
             # trigger a reparse.
             "1.6.0": "1.7.0",
+            # 1.7.1 replaces invalid transcript session/agent ids with a
+            # quarantined stand-in where entries are read. Entry rows pass
+            # through that check again on load, but the derived rows
+            # (sessions, rendered-page records, the search index) of a
+            # cache built earlier still hold the original ids.
+            "1.7.0": "1.7.1",
         }
 
         cache_ver = version.parse(cache_version)
@@ -3875,6 +4317,7 @@ class CacheManager:
                         total_output_tokens=row["total_output_tokens"],
                         total_cache_creation_tokens=row["total_cache_creation_tokens"],
                         total_cache_read_tokens=row["total_cache_read_tokens"],
+                        peak_context_tokens=_row_peak(row),
                         team_name=row["team_name"]
                         if "team_name" in row.keys()
                         else None,
@@ -3896,14 +4339,24 @@ class CacheManager:
 
         with self._get_connection() as conn:
             rows = conn.execute(
-                """SELECT content FROM messages
+                """SELECT content, image_refs FROM messages
                    WHERE project_id = ? AND session_id = ?
                    ORDER BY timestamp NULLS LAST""",
                 (self._project_id, session_id),
             ).fetchall()
+            blobs = self._row_blobs(conn, rows)
 
-        # Content is stored as compressed, compact JSON - just decompress
-        return [zlib.decompress(row["content"]).decode("utf-8") for row in rows]
+        # Content is stored as compressed, compact JSON: decompress, and put
+        # its images back (`cache_images`) where it has any.
+        lines: List[str] = []
+        for row in rows:
+            text = zlib.decompress(row["content"]).decode("utf-8")
+            if _row_has_images(row):
+                content = json.loads(text)
+                restore_images(content, blobs, missing_ok=True)
+                text = json.dumps(content, separators=(",", ":"))
+            lines.append(text)
+        return lines
 
     def load_session_entries(self, session_id: str) -> List[TranscriptEntry]:
         """Load transcript entries for a session from cache.
@@ -3922,12 +4375,14 @@ class CacheManager:
 
         with self._get_connection() as conn:
             rows = conn.execute(
-                """SELECT content FROM messages
+                """SELECT content, image_refs FROM messages
                    WHERE project_id = ? AND session_id = ?
                    ORDER BY timestamp NULLS LAST""",
                 (self._project_id, session_id),
             ).fetchall()
 
+        # An archived session may have no transcript left to parse again:
+        # an image gone from the cache renders as a placeholder.
         return [self._deserialize_entry(row) for row in rows]
 
     # ========== Page Cache Methods (Pagination) ==========
@@ -4268,7 +4723,13 @@ class CacheManager:
                 """SELECT html_path FROM html_pages WHERE project_id = ?""",
                 (self._project_id,),
             ).fetchall()
-            html_paths = [row["html_path"] for row in rows]
+            # The callers delete these files. A row is data from a cache
+            # that may have been built elsewhere, so only a bare page name
+            # is returned: never a path that could name a file outside the
+            # project's output directory.
+            html_paths = [
+                row["html_path"] for row in rows if _is_bare_page_name(row["html_path"])
+            ]
 
             # Delete all pages (cascade deletes page_sessions)
             conn.execute(
@@ -4402,7 +4863,7 @@ def get_all_cached_projects(
     result: List[tuple[str, bool]] = []
 
     try:
-        conn = sqlite3.connect(actual_db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(actual_db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -4450,7 +4911,7 @@ def find_session_in_cache(
         return []
 
     try:
-        conn = sqlite3.connect(actual_db_path, timeout=cache_busy_timeout())
+        conn = connect_existing_cache(actual_db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(

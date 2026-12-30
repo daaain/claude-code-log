@@ -19,6 +19,11 @@ Design notes, in case the shape looks arbitrary:
   which is a DNS-rebinding hole — and the read side already exposes every
   transcript in the archive, so this matters before any write endpoint
   exists, not after.
+* **So is where a request came from.** Another site's page can't read our
+  responses, but it can *run* one: `recent-data.js` included by a
+  `<script>` tag hands it the recent sessions, encrypted (`page_key.py`).
+  Requests other sites' pages make (`Sec-Fetch-Site`) are refused as a
+  second layer; see `_is_from_another_site`.
 * **The search core is HTTP-free.** Everything interesting lives in
   `search.py` as plain functions; this module is the adapter.
 * **File responses carry `X-Content-Revision`.** The live page asks "did
@@ -35,10 +40,12 @@ import http.server
 import json
 import os
 import stat
+import sys
 import threading
 import time
+import traceback
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Optional
+from typing import Any, BinaryIO, Callable, Iterable, Optional
 
 from .cache import get_library_version
 from .utils import retry_on_sharing_violation
@@ -54,6 +61,10 @@ API_PREFIX = "/api/"
 # advertising an ETag would make browsers stop getting 304s on the
 # multi-MB pages that make 304s worth having.
 REVISION_HEADER = "X-Content-Revision"
+
+# `Host` names that address us as loopback (port stripped). The empty
+# string is an HTTP/1.0 request with no `Host` at all.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1", ""})
 
 # How long a file's mtime must have been in the past before a cached
 # digest for it can be trusted. A write landing after we hashed can only
@@ -73,6 +84,12 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     allowed_hosts: frozenset[str] = frozenset()
     server_version = f"claude-code-log/{get_library_version()}"
     sys_version = ""
+    # HTML's referenced images are AVIF, which Python's mimetypes only
+    # learned in 3.11.
+    extensions_map = {
+        **http.server.SimpleHTTPRequestHandler.extensions_map,
+        ".avif": "image/avif",
+    }
 
     # Digest of the file this request is answering with, computed in
     # `send_head` and emitted by `end_headers`. `None` for everything
@@ -87,16 +104,47 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     # ---- security -------------------------------------------------------
 
     def _host_is_allowed(self) -> bool:
-        """Reject requests that don't address us as loopback.
+        """Reject requests that don't address us by a name we were given.
 
         A page on the open web can point a hostname at 127.0.0.1 (DNS
         rebinding) and then read our responses same-origin. Checking `Host`
-        blocks that; there is no legitimate request with another value here.
+        blocks that. The only legitimate values are loopback, plus any
+        names `serve --allow-host` opted into for a reverse proxy.
         """
         host = self.headers.get("Host", "")
         # Strip the port: loopback on any port is us.
         hostname = host.rsplit(":", 1)[0] if ":" in host else host
         return hostname.lower() in self.allowed_hosts
+
+    def _is_from_another_site(self) -> bool:
+        """Whether another site's page made the browser send this request.
+
+        The Host check doesn't cover a page that simply names us:
+        `<script src="http://127.0.0.1:8010/recent-data.js">` runs our
+        file in *its* page, and `recent-data.js` hands the recent sessions
+        to whatever `window.__cclRecent` that page defined. Same-origin
+        rules only stop a page reading a response; a script is executed.
+        The payload is encrypted (`page_key.py`), so this is a second
+        layer: for that file, and for anything script-shaped added later.
+
+        Browsers label each request's source in `Sec-Fetch-Site`. Ours
+        say `same-origin`, a typed URL or bookmark says `none`. Anything
+        else is refused, `same-site` included — to a browser, every app
+        forwarded to 127.0.0.1 shares our site — except a top-level
+        navigation: following a link into the archive gives the linking
+        page nothing it can read.
+
+        No header means a non-browser client (curl) or a browser too old
+        to send one (Safari before 16.4); those are let through, as before.
+        """
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is None or site in ("same-origin", "none"):
+            return False
+        top_level_navigation = (
+            self.headers.get("Sec-Fetch-Mode") == "navigate"
+            and self.headers.get("Sec-Fetch-Dest") == "document"
+        )
+        return not top_level_navigation
 
     # ---- plumbing -------------------------------------------------------
 
@@ -214,6 +262,13 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self) -> None:
         if self._revision is not None:
             self.send_header(REVISION_HEADER, self._revision)
+        # Every answer depends on where the request came from
+        # (`_is_from_another_site`), so a cache must not hand one page's
+        # copy to another: without this, a file our own page cached (fresh
+        # by heuristic, from `Last-Modified`) answered a page on another
+        # loopback port, which shares our cache partition, and the refusal
+        # was never asked. 304s carry it too.
+        self.send_header("Vary", "Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest")
         super().end_headers()
 
     def _split_query(self) -> tuple[str, dict[str, str]]:
@@ -229,6 +284,9 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if not self._host_is_allowed():
             self._send_json({"error": "invalid Host header"}, status=421)
             return
+        if self._is_from_another_site():
+            self._send_json({"error": "requests from other sites are refused"}, 403)
+            return
 
         path, params = self._split_query()
         if path.startswith(API_PREFIX) or path == API_PREFIX.rstrip("/"):
@@ -241,8 +299,13 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             except ValueError as exc:
                 # Bad user input (unparseable filter, malformed query).
                 self._send_json({"error": str(exc)}, status=400)
-            except Exception as exc:  # pragma: no cover - defensive
-                self._send_json({"error": repr(exc)}, status=500)
+            except Exception:
+                # The detail goes to the server's stderr, not the response:
+                # an exception's text can carry local paths. Written
+                # directly, since this handler silences log_message (and
+                # log_error with it).
+                sys.stderr.write(f"API error on {path}:\n{traceback.format_exc()}")
+                self._send_json({"error": "internal error"}, status=500)
             return
 
         super().do_GET()
@@ -250,6 +313,10 @@ class ArchiveHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self) -> None:  # noqa: N802
         if not self._host_is_allowed():
             self.send_response(421)
+            self.end_headers()
+            return
+        if self._is_from_another_site():
+            self.send_response(403)
             self.end_headers()
             return
         super().do_HEAD()
@@ -284,7 +351,14 @@ class ArchiveServer:
         api_routes: Optional[dict[str, Callable[[dict[str, str]], Any]]] = None,
         host: str = "127.0.0.1",
         port: int = 8010,
+        extra_hosts: Iterable[str] = (),
     ) -> None:
+        """``extra_hosts``: names to accept in `Host` besides loopback.
+
+        For a reverse proxy that forwards to loopback but keeps the
+        browser's `Host` — `tailscale serve` does exactly that. Matched
+        whole and case-insensitively, any port; the bind is unchanged.
+        """
         self.directory = directory
         self.host = host
         routes: dict[str, Callable[[dict[str, str]], Any]] = {
@@ -294,7 +368,7 @@ class ArchiveServer:
             },
         }
         routes.update(api_routes or {})
-        allowed = frozenset({"127.0.0.1", "localhost", "[::1]", "::1", ""})
+        allowed = LOOPBACK_HOSTS | {name.lower() for name in extra_hosts}
         self._httpd = http.server.ThreadingHTTPServer(
             (host, port), build_handler(directory, routes, allowed)
         )

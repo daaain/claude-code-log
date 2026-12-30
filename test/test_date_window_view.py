@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pytest
+
+from claude_code_log.recent import read_recent_data
 from click.testing import CliRunner
 
 from claude_code_log.cli import main
@@ -41,7 +43,8 @@ from claude_code_log.converter import (
 
 from test.test_date_filtered_runs import _append, _entry, _turn
 
-WINDOW = {"from_date": "2026-01-02", "to_date": "2026-01-02"}
+# The window every view here is written for: one day, from and to.
+DAY = "2026-01-02"
 INSIDE = {"s-day2", "s-span"}
 OUTSIDE = {"s-day1", "s-gap"}
 
@@ -93,6 +96,7 @@ def _window(
     fmt: str = "html",
     force: bool = False,
     jobs: int = 1,
+    show_temp_projects: bool = False,
 ) -> Path:
     return process_projects_hierarchy(
         projects,
@@ -100,7 +104,9 @@ def _window(
         output_format=fmt,
         output_dir=output_dir,
         force=force,
-        **WINDOW,
+        from_date=DAY,
+        to_date=DAY,
+        show_temp_projects=show_temp_projects,
     )
 
 
@@ -135,11 +141,16 @@ def _render_rows(cache: Path) -> List[Tuple[Any, ...]]:
 
 
 def _hrefs(text: str) -> Set[str]:
-    """The relative page links in an index page or the recent-data script."""
+    """The relative page links in an index page or the recent page's data."""
     found = re.findall(r"""href=['"]([^'"#?]+)""", text)
     found += re.findall(r'"href":\s*"([^"#?]+)"', text)
-    # Not the search script's template literals, nor absolute links.
-    return {link for link in found if not link.startswith(("http", "/", "$"))}
+    # Not the search script's template literals, nor absolute links; the
+    # pages write their relative links as `./…` (`utils.relative_href`).
+    return {
+        link.removeprefix("./")
+        for link in found
+        if not link.startswith(("http", "/", "$"))
+    }
 
 
 def _session_ids(names: Set[str]) -> Set[str]:
@@ -180,7 +191,7 @@ def test_no_page_of_the_view_links_a_file_it_did_not_write(
     view = tmp_path / "view"
     _window(projects, view)
     links = _hrefs((view / "index.html").read_text(encoding="utf-8"))
-    links |= _hrefs((view / "recent-data.js").read_text(encoding="utf-8"))
+    links |= _hrefs(json.dumps(_recent_payload(view)))
     assert any("session-" in link for link in links), links
     dead = sorted(link for link in links if not (view / link).is_file())
     assert dead == []
@@ -239,7 +250,8 @@ def test_without_a_cache_the_view_shows_the_same_sessions(
         output_format="json",
         output_dir=view,
         use_cache=False,
-        **WINDOW,
+        from_date=DAY,
+        to_date=DAY,
     )
     summary = "all-projects-summary.json"
 
@@ -252,7 +264,7 @@ def test_without_a_cache_the_view_shows_the_same_sessions(
 
     html = tmp_path / "html"
     process_projects_hierarchy(
-        projects, jobs=1, output_dir=html, use_cache=False, **WINDOW
+        projects, jobs=1, output_dir=html, use_cache=False, from_date=DAY, to_date=DAY
     )
     written = set(_pages(html))
     assert _session_ids(written) == INSIDE
@@ -271,7 +283,8 @@ def test_one_project_without_a_cache_writes_the_window_s_session_pages(
         output_root=view,
         use_cache=False,
         silent=True,
-        **WINDOW,
+        from_date=DAY,
+        to_date=DAY,
     )
     assert _session_ids(set(_pages(view))) == INSIDE
     assert not (tmp_path / "cache.db").exists()
@@ -279,8 +292,7 @@ def test_one_project_without_a_cache_writes_the_window_s_session_pages(
 
 def _recent_payload(index_dir: Path) -> Dict[str, Any]:
     text = (index_dir / "recent-data.js").read_text(encoding="utf-8")
-    start = text.index("__cclRecent(") + len("__cclRecent(")
-    return json.loads(text[start : text.rindex(");")])
+    return read_recent_data(text)
 
 
 def test_the_recent_page_lists_the_window_s_sessions_with_its_counts(
@@ -292,7 +304,9 @@ def test_the_recent_page_lists_the_window_s_sessions_with_its_counts(
     session's, as on the index."""
     _full(projects)
     view = tmp_path / "view"
-    _window(projects, view)
+    # The fixture's sessions ran in /tmp, which the page leaves out by
+    # default (test_recent.py pins that under a window too).
+    _window(projects, view, show_temp_projects=True)
     payload = _recent_payload(view)
     sessions = {s["id"]: s for s in payload["sessions"]}
     assert set(sessions) == INSIDE
@@ -405,7 +419,9 @@ def test_one_project_counts_only_the_window_s_session_pages(
     held = dest / "session-s-day1.html"
     held.parent.mkdir(parents=True)
     held.write_text("mine", encoding="utf-8")
-    convert_jsonl_to("html", mixed, output_root=dest, silent=True, **WINDOW)
+    convert_jsonl_to(
+        "html", mixed, output_root=dest, silent=True, from_date=DAY, to_date=DAY
+    )
     assert held.read_text(encoding="utf-8") == "mine"
     assert _session_ids(set(_pages(dest))) == INSIDE | {"s-day1"}
 
@@ -479,15 +495,17 @@ def test_one_project_converted_on_its_own_follows_the_same_rule(
     convert_jsonl_to("html", mixed, silent=True)
     rows = _render_rows(tmp_path / "cache.db")
     with pytest.raises(WindowOutputExists) as raised:
-        convert_jsonl_to("html", mixed, silent=True, **WINDOW)
+        convert_jsonl_to("html", mixed, silent=True, from_date=DAY, to_date=DAY)
     assert raised.value.path == mixed / "combined_transcripts.html"
 
     view = tmp_path / "view"
-    convert_jsonl_to("html", mixed, output_root=view, silent=True, **WINDOW)
+    convert_jsonl_to(
+        "html", mixed, output_root=view, silent=True, from_date=DAY, to_date=DAY
+    )
     assert _session_ids(set(_pages(view))) == INSIDE
     assert _render_rows(tmp_path / "cache.db") == rows
 
-    convert_jsonl_to("html", mixed, silent=True, force=True, **WINDOW)
+    convert_jsonl_to("html", mixed, silent=True, force=True, from_date=DAY, to_date=DAY)
     assert "ONLY-DAY-ONE" not in (mixed / "combined_transcripts.html").read_text(
         encoding="utf-8"
     )
@@ -530,13 +548,15 @@ def test_one_transcript_file_follows_the_same_rule(
     transcript = projects / "-mixed" / "s-day2.jsonl"
     page = convert_jsonl_to("html", transcript, silent=True)
     with pytest.raises(WindowOutputExists) as raised:
-        convert_jsonl_to("html", transcript, silent=True, **WINDOW)
+        convert_jsonl_to("html", transcript, silent=True, from_date=DAY, to_date=DAY)
     assert raised.value.path == page
     # One file's view is one page, which another --output does move.
     assert "another --output" in str(raised.value)
     assert "--combined only" not in str(raised.value)
     elsewhere = tmp_path / "day-two.html"
-    convert_jsonl_to("html", transcript, elsewhere, silent=True, **WINDOW)
+    convert_jsonl_to(
+        "html", transcript, elsewhere, silent=True, from_date=DAY, to_date=DAY
+    )
     assert "ONLY-DAY-TWO" in elsewhere.read_text(encoding="utf-8")
 
 
@@ -568,9 +588,9 @@ def test_the_refusal_names_the_file_and_both_ways_out(projects: Path) -> None:
 def test_the_refusal_for_one_project_offers_what_can_move_its_pages(
     projects: Path,
 ) -> None:
-    """For a project, ``--output`` names the combined page only: its
-    session pages are written into the project whatever it names, so a
-    refusal there offers the combined page alone instead."""
+    """For a project, an ``--output`` *file* names the combined page only:
+    its session pages are written into the project, so a refusal there
+    offers an output directory, or the combined page alone."""
     _full(projects)
     result = CliRunner().invoke(
         main,
@@ -588,6 +608,7 @@ def test_the_refusal_for_one_project_offers_what_can_move_its_pages(
     assert str(projects / "-mixed" / "session-s-day2.html") in result.output
     assert "--force" in result.output
     assert "--combined only" in result.output
+    assert "--output directory" in result.output
     assert "another --output" not in result.output
 
 
@@ -595,7 +616,8 @@ def test_the_refusal_for_one_project_s_session_pages_alone_offers_force(
     projects: Path,
 ) -> None:
     """With ``--combined no`` there is no combined page to send elsewhere,
-    and the session pages go into the project: only --force is left."""
+    and the session pages go into the project unless an output directory
+    is given: --force or such a directory are left."""
     _full(projects)
     result = CliRunner().invoke(
         main,
@@ -612,8 +634,37 @@ def test_the_refusal_for_one_project_s_session_pages_alone_offers_force(
     assert result.exit_code == 1, result.output
     assert str(projects / "-mixed" / "session-s-day2.html") in result.output
     assert "--force" in result.output
+    assert "--output directory" in result.output
     assert "--combined only" not in result.output
     assert "another --output" not in result.output
+
+
+def test_an_output_directory_takes_one_project_s_whole_view(
+    projects: Path, tmp_path: Path
+) -> None:
+    """A suffix-less ``--output`` is a directory for one project as it is
+    for --all-projects: the view's session pages go there with its combined
+    page, so the full view in the project is neither refused nor touched."""
+    mixed = projects / "-mixed"
+    _full(projects)
+    before = {p.name: p.stat().st_mtime_ns for p in mixed.glob("*.html")}
+    view = tmp_path / "view"
+    result = CliRunner().invoke(
+        main,
+        [
+            str(mixed),
+            "-o",
+            str(view),
+            "--from-date",
+            "2026-01-02",
+            "--to-date",
+            "2026-01-02",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (view / "combined_transcripts.html").exists()
+    assert _session_ids(set(_pages(view))) == INSIDE
+    assert {p.name: p.stat().st_mtime_ns for p in mixed.glob("*.html")} == before
 
 
 def test_force_is_accepted_with_a_window_only(projects: Path) -> None:

@@ -60,6 +60,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
@@ -146,6 +147,12 @@ class _WorkerSetup:
     # HTML theme (utils.THEME_CHOICES). Defaulted only so the field can
     # follow `session_tree`; make_render_pool always passes it.
     theme: str = "default"
+    # Where the units' images are (`image_store`): the parent's caches,
+    # and any image the parent holds that no cache has stored yet (none,
+    # once the refresh that parsed it has committed). Filled as the pool
+    # starts, after the refresh.
+    image_caches: Optional[List[str]] = None
+    held_images: Optional[Dict[str, bytes]] = None
 
 
 RENDER_JOBS_ENV = "CLAUDE_CODE_LOG_RENDER_JOBS"
@@ -265,25 +272,40 @@ def _parse_vm_stat(output: str) -> Optional[int]:
     return pages * page_size
 
 
+# How long a `vm_stat` reading stands for the next ask. A watch tick asks
+# up to three times within a second (the fan-out's cap, then the entry
+# store's valve for each file it holds), and each ask forked a process;
+# free memory does not move on that scale.
+VM_STAT_REUSE_SECONDS = 2.0
+_vm_stat_reading: Optional[tuple[float, Optional[int]]] = None
+
+
 def _darwin_available_bytes() -> Optional[int]:
     """Reclaimable memory on macOS, or None off-macOS / on any failure.
 
     macOS has no ``MemAvailable`` and no ``SC_AVPHYS_PAGES``, so this shells
     out to ``vm_stat`` (present on every macOS, no dependency needed). Any
     failure returns None and the caller falls back to its conservative
-    unknown-memory behaviour.
+    unknown-memory behaviour. A reading is reused for
+    ``VM_STAT_REUSE_SECONDS``.
     """
+    global _vm_stat_reading
     if sys.platform != "darwin":
         return None
+    now = time.monotonic()
+    if _vm_stat_reading is not None and now - _vm_stat_reading[0] < (
+        VM_STAT_REUSE_SECONDS
+    ):
+        return _vm_stat_reading[1]
     try:
         completed = subprocess.run(
             ["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=5
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if completed.returncode != 0:
-        return None
-    return _parse_vm_stat(completed.stdout)
+    reading = _parse_vm_stat(completed.stdout) if completed.returncode == 0 else None
+    _vm_stat_reading = (now, reading)
+    return reading
 
 
 def _windows_available_bytes() -> Optional[int]:
@@ -460,8 +482,13 @@ def _init_render_worker(setup: _WorkerSetup) -> None:
     """
     global _worker_setup, _worker_cache_manager
 
+    from . import image_store
     from .cache import CacheManager
 
+    for db_path in reversed(setup.image_caches or []):
+        image_store.register_cache(Path(db_path))
+    for digest, data in (setup.held_images or {}).items():
+        image_store.hold(digest, data)
     _worker_setup = setup
     _worker_cache_manager = CacheManager(
         Path(setup.project_dir), setup.library_version, read_only=True
@@ -615,7 +642,16 @@ class RenderPool:
             # uses it: fork is unsafe with threads and inherits arbitrary
             # parent state — including, here, the parent's open SQLite
             # connections.
+            from dataclasses import replace
+
+            from . import image_store
+
             ctx = multiprocessing.get_context("spawn")
+            self._setup = replace(
+                self._setup,
+                image_caches=[str(p) for p in image_store.registered_caches()],
+                held_images=image_store.held_images() or None,
+            )
             self._executor = ProcessPoolExecutor(
                 max_workers=self._max_workers,
                 mp_context=ctx,

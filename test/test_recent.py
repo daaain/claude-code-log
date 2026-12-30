@@ -8,17 +8,17 @@ and that the conversion writes the page and its self-refresh data file.
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import pytest
 
+import claude_code_log.cache as cache_module
 import claude_code_log.recent as recent_module
 
 from claude_code_log.converter import load_transcript, process_projects_hierarchy
-from claude_code_log.cache import CacheManager
+from claude_code_log.cache import CacheManager, get_cache_db_path
 from claude_code_log.recent import (
     RECENT_DATA,
     RECENT_PAGE,
@@ -32,6 +32,7 @@ from claude_code_log.recent import (
     build_recent_payload,
     payload_json,
     read_session,
+    read_recent_data,
     recent_data_js,
     session_exit,
     summarise_session,
@@ -85,19 +86,28 @@ class _Session:
         )
 
     def reply(
-        self, minutes_ago: float, text: str, model: str = "claude-opus", **extra: Any
+        self,
+        minutes_ago: float,
+        text: str,
+        model: str = "claude-opus",
+        usage: Optional[dict[str, int]] = None,
+        **extra: Any,
     ) -> None:
+        """Claude's text reply; ``usage`` is its API call's token usage."""
+        message: dict[str, Any] = {
+            "id": f"m-{self._n}",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{"type": "text", "text": text}],
+        }
+        if usage is not None:
+            message["usage"] = usage
         self._base(
             "assistant",
             minutes_ago,
             requestId=f"req-{self._n}",
-            message={
-                "id": f"m-{self._n}",
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [{"type": "text", "text": text}],
-            },
+            message=message,
             **extra,
         )
 
@@ -411,6 +421,37 @@ def test_sidechain_entries_are_left_out(tmp_path: Path) -> None:
     info = s.summary(tmp_path)
     assert info["turnCount"] == 1
     assert info["state"] == "done"
+
+
+def _usage(fresh: int, written: int, read: int) -> dict[str, int]:
+    """An API call's usage: fresh input, cache written, cache read."""
+    return {
+        "input_tokens": fresh,
+        "cache_creation_input_tokens": written,
+        "cache_read_input_tokens": read,
+        "output_tokens": 500,
+    }
+
+
+def test_the_context_is_what_the_latest_call_read(tmp_path: Path) -> None:
+    """The context is the latest main-chain call's input + cache tokens."""
+    s = _Session()
+    s.prompt(30, "Start.")
+    s.reply(29, "Started.", usage=_usage(3, 20_000, 0))
+    s.prompt(20, "Go on.")
+    s.reply(19, "Going.", usage=_usage(5, 1_000, 20_000))
+    # Neither a sub-agent's call nor a synthetic error is the session's.
+    s.reply(18, "sub-agent reply", usage=_usage(1, 0, 90_000), isSidechain=True)
+    s.reply(17, "API Error: overloaded", model="<synthetic>", usage=_usage(0, 0, 0))
+    assert s.summary(tmp_path)["context"] == 21_005
+
+
+def test_no_usage_is_no_context(tmp_path: Path) -> None:
+    """With no usage on record the context is unknown, not zero."""
+    s = _Session()
+    s.prompt(30, "Start.")
+    s.reply(29, "Started.")
+    assert s.summary(tmp_path)["context"] is None
 
 
 def test_turns_older_than_the_horizon_are_counted_not_listed(tmp_path: Path) -> None:
@@ -1072,15 +1113,13 @@ def test_payload_lists_recent_sessions_across_projects(archive: Path) -> None:
     assert session["state"] == "asked"
     assert session["project"] == "foldyard"
     assert session["short"] == "aaaa1111"
-    assert session["href"] == "-home-u-code-foldyard/session-aaaa1111-recent.html"
+    assert session["href"] == "./-home-u-code-foldyard/session-aaaa1111-recent.html"
     assert payload["generatedAt"] == NOW_MS
     assert payload["v"] == 1
 
 
 def _data_payload(path: Path) -> dict[str, Any]:
-    match = re.search(r"__cclRecent\((\{.*\})\);", path.read_text(encoding="utf-8"))
-    assert match, "recent-data.js should hand the page its payload"
-    return json.loads(match.group(1))
+    return read_recent_data(path.read_text(encoding="utf-8"))
 
 
 def test_conversion_writes_the_page_and_its_data(archive: Path) -> None:
@@ -1195,6 +1234,86 @@ def test_a_memo_reuses_unchanged_sessions(
     assert grown["sessions"][0]["turnCount"] == 2
 
 
+def test_a_memo_does_not_outlive_its_cache(
+    two_sessions: tuple[Path, _Session, _Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache deleted and rebuilt under a running watch (`--clear-cache`)
+    numbers its rows from 1 again, so a session's entry count and highest
+    row id can repeat exactly. The memo key includes the cache's creation,
+    so nothing kept from the old cache is served from the new one."""
+    projects, _first, _second = two_sessions
+    db_path = get_cache_db_path(projects)
+
+    def rebuild() -> list[tuple[str, int, int]]:
+        for leftover in db_path.parent.glob(db_path.name + "*"):
+            if leftover.is_file():
+                leftover.unlink()
+        # Deleted here rather than by another process's --clear-cache, so
+        # forget that this process already migrated the file.
+        cache_module.forget_cache_schema(db_path)
+        # Serial, so both rebuilds number the rows alike.
+        process_projects_hierarchy(projects, silent=True, jobs=1)
+        return [
+            (row["session_id"], row["entry_count"], row["entry_max_id"])
+            for row in recent_module._session_rows(db_path, "2000-01-01", 60)
+        ]
+
+    old_keys = rebuild()
+    assert len(old_keys) == 2
+    loaded = _count_loads(monkeypatch)
+    memo = RecentMemo()
+    build_recent_payload(projects, now=NOW, memo=memo)
+    assert rebuild() == old_keys, "the rebuild must repeat the rows' numbers"
+    loaded.clear()
+    build_recent_payload(projects, now=NOW, memo=memo)
+    assert sorted(loaded) == ["aaaa1111-first", "bbbb2222-second"]
+
+
+def test_a_hierarchy_pass_reuses_a_memo(
+    two_sessions: tuple[Path, _Session, _Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`watch --all-projects` hands its memo to every pass, so a pass
+    re-reads only the recent sessions that changed, and writes the data
+    file a pass without one writes. Under a date window the summaries
+    depend on the window, so the memo is left alone."""
+    projects, _first, second = two_sessions
+    real = recent_module.build_recent_payload
+
+    def at_now(projects_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        kwargs.setdefault("now", NOW)
+        return real(projects_dir, **kwargs)
+
+    monkeypatch.setattr(recent_module, "build_recent_payload", at_now)
+    process_projects_hierarchy(projects, silent=True)
+    without_memo = _data_payload(projects / RECENT_DATA)
+
+    loaded = _count_loads(monkeypatch)
+    memo = RecentMemo()
+    process_projects_hierarchy(projects, silent=True, recent_memo=memo)
+    assert sorted(loaded) == ["aaaa1111-first", "bbbb2222-second"]
+    assert _data_payload(projects / RECENT_DATA) == without_memo
+
+    loaded.clear()
+    process_projects_hierarchy(projects, silent=True, recent_memo=memo)
+    assert loaded == []
+    assert _data_payload(projects / RECENT_DATA) == without_memo
+
+    second.prompt(5, "And another thing.")
+    second.reply(4, "Done too.")
+    second.write(projects / "-home-u-code-other" / f"{second.session_id}.jsonl")
+    loaded.clear()
+    process_projects_hierarchy(projects, silent=True, recent_memo=memo)
+    assert loaded == ["bbbb2222-second"]
+
+    kept = len(memo)
+    loaded.clear()
+    process_projects_hierarchy(
+        projects, silent=True, recent_memo=memo, from_date="2026-10-01", force=True
+    )
+    assert sorted(loaded) == ["aaaa1111-first", "bbbb2222-second"]
+    assert len(memo) == kept
+
+
 def test_a_memoised_summary_still_follows_the_clock(
     two_sessions: tuple[Path, _Session, _Session],
 ) -> None:
@@ -1275,3 +1394,113 @@ def test_a_memoised_summary_still_sees_the_exit(
         build_recent_payload(projects, now=NOW, memo=memo)["sessions"][0]["state"]
         == "done"
     )
+
+
+# -- sessions run in a temp dir ----------------------------------------------
+
+
+@pytest.fixture
+def temp_burst(tmp_path: Path) -> Path:
+    """One real session, then three newer ones a test suite ran in /tmp."""
+    projects = tmp_path / "projects"
+    real = _Session("aaaa1111-real", cwd="/home/u/code/foldyard")
+    real.prompt(60, "Pin the cache mode.")
+    real.reply(59, "Pinned.")
+    _project(projects, "-home-u-code-foldyard", real)
+    for n in range(3):
+        cwd = f"/private/var/folders/5l/x/T/pytest-of-u/pytest-{n}/repo"
+        burst = _Session(f"tttt000{n}-temp", cwd=cwd)
+        burst.prompt(10 + n, "Return an empty list of findings.")
+        burst.reply(9 + n, "[]")
+        _project(projects, cwd.replace("/", "-"), burst)
+    return projects
+
+
+def test_sessions_run_in_a_temp_dir_are_left_out(
+    temp_burst: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process_projects_hierarchy(temp_burst, silent=True)
+    # Fewer places than temp sessions: the filter runs before the cut, so
+    # the burst cannot crowd the real session off the page.
+    monkeypatch.setattr(recent_module, "MAX_SESSIONS", 2)
+    payload = build_recent_payload(temp_burst, now=NOW)
+    assert [s["id"] for s in payload["sessions"]] == ["aaaa1111-real"]
+
+
+def test_show_temp_projects_keeps_them(
+    temp_burst: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process_projects_hierarchy(temp_burst, silent=True)
+    monkeypatch.setattr(recent_module, "MAX_SESSIONS", 2)
+    payload = build_recent_payload(temp_burst, now=NOW, show_temp_projects=True)
+    assert [s["id"] for s in payload["sessions"]] == ["tttt0000-temp", "tttt0001-temp"]
+
+
+def test_write_recent_data_threads_show_temp_projects(temp_burst: Path) -> None:
+    process_projects_hierarchy(temp_burst, silent=True)
+    ids = {
+        flag: [
+            s["id"]
+            for s in (
+                write_recent_data(
+                    temp_burst, temp_burst, now=NOW, show_temp_projects=flag
+                )
+                or {}
+            )["sessions"]
+        ]
+        for flag in (False, True)
+    }
+    assert ids[False] == ["aaaa1111-real"]
+    assert len(ids[True]) == 4
+
+
+def test_a_date_window_leaves_temp_sessions_out_too(temp_burst: Path) -> None:
+    """The window's sessions come from the index's cards, temp ones included
+    (folded, not dropped): the page still leaves them out."""
+    day = NOW.strftime("%Y-%m-%d")
+    process_projects_hierarchy(temp_burst, silent=True, from_date=day, to_date=day)
+    payload = _data_payload(temp_burst / RECENT_DATA)
+    assert [s["id"] for s in payload["sessions"]] == ["aaaa1111-real"]
+    process_projects_hierarchy(
+        temp_burst,
+        silent=True,
+        from_date=day,
+        to_date=day,
+        force=True,
+        show_temp_projects=True,
+    )
+    payload = _data_payload(temp_burst / RECENT_DATA)
+    assert len(payload["sessions"]) == 4
+
+
+def test_a_date_window_classifies_by_cwd_before_its_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window's candidates are keyed by project folder, but the recorded
+    cwd decides, before the cut: temp-cwd sessions under a real-looking
+    folder can't take the places, and a real cwd under a temp-looking
+    folder stays."""
+    projects = tmp_path / "projects"
+    real = _Session("aaaa1111-real", cwd="/home/u/code/foldyard")
+    real.prompt(60, "Pin the cache mode.")
+    real.reply(59, "Pinned.")
+    _project(projects, "-home-u-code-foldyard", real)
+    moved = _Session("bbbb2222-moved", cwd="/home/u/code/moved")
+    moved.prompt(50, "Carry on.")
+    moved.reply(49, "Done.")
+    _project(projects, "-tmp-moved", moved)
+    burst_dir = projects / "-home-u-code-burst"
+    burst_dir.mkdir(parents=True)
+    for n in range(3):
+        burst = _Session(f"tttt000{n}-temp", cwd=f"/tmp/pytest-{n}/repo")
+        burst.prompt(10 + n, "Return an empty list of findings.")
+        burst.reply(9 + n, "[]")
+        burst.write(burst_dir / f"{burst.session_id}.jsonl")
+    monkeypatch.setattr(recent_module, "MAX_SESSIONS", 2)
+    day = NOW.strftime("%Y-%m-%d")
+    process_projects_hierarchy(projects, silent=True, from_date=day, to_date=day)
+    payload = _data_payload(projects / RECENT_DATA)
+    assert [s["id"] for s in payload["sessions"]] == [
+        "bbbb2222-moved",
+        "aaaa1111-real",
+    ]

@@ -1,0 +1,13 @@
+{#- Minimal theme: a turn's token figures in the gutter (transcript.html),
+    never rendered for the classic theme.
+
+    Two lines, the context (cache read + new input, `98k+20k`) over the
+    output (`364`), both carrying the tooltip that spells them out
+    (minimal_theme.compact_token_usage_parts / token_usage_tooltip).
+    `extra` adds a class to both spans: `mn-tok-pair` marks a pair's figures
+    shown in its last half's gutter (TemplateMessage.pair_token_usage). -#}
+{% macro mn_tokens(usage, extra='') -%}
+{%- set parts = mn_compact_token_parts(usage) -%}
+{%- set tip = mn_token_tooltip(usage) -%}
+<span class='mn-tok{{ extra }}' title='{{ tip }}'>{{ parts[0] }}</span><span class='mn-tok mn-tok-out{{ extra }}' title='{{ tip }}'>{{ parts[1] }}</span>
+{%- endmacro %}

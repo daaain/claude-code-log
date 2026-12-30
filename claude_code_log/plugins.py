@@ -23,6 +23,7 @@ that the built-in chain has already classified (typically as
 
 from __future__ import annotations
 
+import copy
 import logging
 from importlib.metadata import EntryPoint, entry_points
 from typing import (
@@ -44,7 +45,8 @@ if TYPE_CHECKING:
         render_markdown,
         render_markdown_collapsible,
     )
-    from .image_export import is_safe_image_source
+    from .image_export import is_safe_image_source, is_safe_source
+    from .image_store import image_base64, image_bytes
     from .markdown.renderer import safe_markdown_inline, safe_markdown_link_target
     from .utils import is_safe_web_url
 
@@ -278,6 +280,13 @@ def apply_transformers(
     candidate's class (subclass check). First non-None return wins;
     candidate passes through unchanged if no transformer matches.
 
+    Transformers get a deep copy of the candidate, made when the first one
+    applies, and that copy goes on from there. The candidate can hold the
+    transcript entry's own values, which ``watch`` keeps between ticks and
+    writes back to the cache (``entry_store.py``): an edit in place shows
+    in the rendered message and stops there. A message nested too deep
+    to copy skips the transformers and renders as it is.
+
     Two defensive surfaces protect downstream code from misbehaving plugins:
 
     1. **Exception capture.** Transformer exceptions are caught and
@@ -292,9 +301,23 @@ def apply_transformers(
        next transformer. This enforces the contract documented on the
        :class:`MessageTransformer` Protocol.
     """
+    copied = False
     for transformer in load_transformers():
         if not isinstance(candidate, transformer.applies_to):
             continue
+        if not copied:
+            # The meta is the message's own, built for it: shared, not copied.
+            memo = {id(candidate.meta): candidate.meta}
+            try:
+                candidate = copy.deepcopy(candidate, memo)
+            except RecursionError:
+                logger.warning(
+                    "message %s: %s nested too deep to copy; skipping plugins",
+                    candidate.meta.uuid,
+                    type(candidate).__name__,
+                )
+                return candidate
+            copied = True
         try:
             replacement = transformer.transform(candidate, meta)
         except Exception as e:  # noqa: BLE001
@@ -378,6 +401,13 @@ _PUBLIC_HELPERS: frozenset[str] = frozenset(
         # ``data`` are untrusted; a plugin building a ``data:`` URL needs the
         # same allowlist (no SVG) + strict base64 check as the core sinks.
         "is_safe_image_source",
+        # An image's source is inline base64 or, for most images, a
+        # reference whose bytes are found by digest (`image_store`): read
+        # either through these, never from a field. ``is_safe_source`` is
+        # the image gate for either kind.
+        "is_safe_source",
+        "image_bytes",
+        "image_base64",
     }
 )
 
@@ -396,9 +426,15 @@ def __getattr__(name: str) -> Any:  # PEP 562
         elif name == "is_safe_web_url":
             # Format-neutral (shared by both renderers) → top-level utils.
             from .utils import is_safe_web_url as resolved
-        elif name == "is_safe_image_source":
-            # Format-neutral image gate → ``image_export.py``.
-            from .image_export import is_safe_image_source as resolved
+        elif name in ("is_safe_image_source", "is_safe_source"):
+            # Format-neutral image gates → ``image_export.py``.
+            from . import image_export
+
+            resolved = getattr(image_export, name)
+        elif name in ("image_bytes", "image_base64"):
+            from . import image_store
+
+            resolved = getattr(image_store, name)
         else:
             from .html import utils as _utils
 
@@ -413,7 +449,10 @@ __all__ = [
     "MessageTransformer",
     "apply_transformers",
     "escape_html",
+    "image_base64",
+    "image_bytes",
     "is_safe_image_source",
+    "is_safe_source",
     "is_safe_web_url",
     "load_transformers",
     "render_markdown",

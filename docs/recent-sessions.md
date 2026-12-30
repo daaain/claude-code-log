@@ -12,6 +12,14 @@ open ~/.claude/projects/recent.html
 It is written on every full run, in both themes, and works opened as a
 file: no server is involved.
 
+Sessions that ran in a temporary directory (`/tmp`, `/private/tmp`,
+`/var/folders`, …), which is where test suites, scratchpad agents and
+scripted `claude -p` calls run, are left out, so a burst of them can't
+push your own sessions off the list. The index folds their projects
+into one *Temporary directories* group for the same reason. To list them
+like any other, pass `--show-temp-projects` (to the run, `serve` or
+`watch`) or set `CLAUDE_CODE_LOG_SHOW_TEMP_PROJECTS=1`.
+
 <video controls muted playsinline preload="metadata" width="100%" src="../assets/demos/7-recent.mp4"></video>
 
 <!-- Chapter 7 of the demo videos (scripts/demos/record.py, chapter_recent);
@@ -19,9 +27,11 @@ file: no server is involved.
 
 ## What a row shows
 
-- **How long ago it last changed, and whose move it is.** The block at the
-  start of the row says *asked you* (the last reply ends on a question,
-  or Claude is waiting on an answer to its questions or on your approval
+- **When it last changed, and whose move it is.** The block at the
+  start of the row counts the minutes since the last update while the
+  prompt cache is still warm, then switches to the clock time of that
+  update (with *today* or the weekday). Under the time it says *asked
+  you* (the last reply ends on a question, or Claude is waiting on an answer to its questions or on your approval
   of its plan), *error* (an API error was the last entry), *finished* (the
   turn ended with nothing asked), *background* (it finished, but work it
   started in the background is still running or a wake-up is due) or
@@ -47,9 +57,11 @@ file: no server is involved.
   wake-up is an alarm clock at the time it is due, often in the hour
   ahead.
 - **The cache countdown.** The prompt cache lasts an hour from the last
-  update, drawn as a pale band. From 45 minutes on, the row says how many
-  minutes are left: reply soon and the next turn still reads the cached
-  context.
+  update, drawn as a blue band ending at its expiry. The band's far end
+  shows the context size: the tokens the session's latest call read,
+  which is what the next turn starts from. From 45 minutes on, the row
+  says how many minutes are left: reply soon and the next turn still
+  reads the cached context.
 
 Press the block (or the chevron beside it) to open the row: the turn,
 tool-call and message counts on the left, and your last prompt and the
@@ -78,7 +90,7 @@ asked you, errored or finished); *by project* groups the rows.
 
 The page refreshes itself. A page opened as a file can't fetch anything,
 but it can load a script, so the data lives in `recent-data.js` beside
-it, and the page reloads that file every 15 seconds and redraws its rows
+it, and the page reloads that file every 3 seconds and redraws its rows
 without losing what you have open. Times and the cache countdown keep
 moving between reloads. A row that moves up the list slides to its new
 place, an open row grows or shrinks smoothly as its last message changes,
@@ -97,6 +109,24 @@ If the data stops changing, the page says how old it is.
 The watch refreshes `recent-data.js` when the watched project sits in the
 default projects directory and no `--output` is given; with a custom
 output tree, a full run (or `watch --all-projects`) keeps it current.
+
+To follow the page from a phone or another computer, serve it over your
+tailnet: see
+[From your other devices, over Tailscale](archive-search.md#from-your-other-devices-over-tailscale).
+
+### Who can read it
+
+Any page can load a script, not just this one, so `recent-data.js` is
+encrypted: a web page, or an HTML file you open from your downloads,
+could otherwise include it and read your recent sessions. Only
+`recent.html` holds the key that decrypts it.
+
+That key comes from a key file claude-code-log makes the first time it
+needs one, `~/.claude-code-log/page.key`, readable only by you
+(`CLAUDE_CODE_LOG_KEY_FILE` moves it). Keep it: if you delete it, a new
+one is made, and the recent page can't read its data until the next full
+run rewrites the page. Session pages use the same key, for following a
+page from disk.
 
 ## With foldyard
 
