@@ -251,7 +251,7 @@ class BaseTranscriptEntry(BaseModel):
     userType: str
     cwd: str
     sessionId: str
-    version: str
+    version: str = ""
     uuid: str
     timestamp: str
     isMeta: Optional[bool] = None
