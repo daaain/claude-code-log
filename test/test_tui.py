@@ -2162,6 +2162,36 @@ class TestMarkdownViewerScreen:
 class TestMarkdownViewerPagination:
     """Tests for pagination in MarkdownViewerScreen."""
 
+    def test_heading_inside_fence_does_not_split_a_message(self, monkeypatch):
+        from claude_code_log.tui import MarkdownViewerScreen
+
+        monkeypatch.setattr(MarkdownViewerScreen, "PAGE_SIZE_CHARS", 90)
+        earlier = "## User: Earlier\n\n" + "A" * 42 + "\n\n"
+        later = (
+            "## User: Next\n\n```\n## quoted heading\n```\n\n### Assistant: Result\n"
+        )
+        assert MarkdownViewerScreen(earlier + later)._pages == [earlier, later]
+
+    def test_long_section_keeps_a_fitting_code_block_together(self, monkeypatch):
+        from claude_code_log.tui import MarkdownViewerScreen
+
+        monkeypatch.setattr(MarkdownViewerScreen, "PAGE_SIZE_CHARS", 64)
+        earlier = "## User\n\n" + "A" * 40 + "\n\n"
+        later = "~~~text\nquoted words\n~~~\n\n### Assistant: Result\n"
+        assert MarkdownViewerScreen(earlier + later)._pages == [earlier, later]
+
+    def test_whitespace_alone_does_not_add_pages(self, monkeypatch):
+        from claude_code_log.tui import MarkdownViewerScreen
+
+        monkeypatch.setattr(MarkdownViewerScreen, "PAGE_SIZE_CHARS", 64)
+        blank = "\n" * 72
+        message = "## User\n\nHello\n"
+        for content in (blank + message, message + blank):
+            pages = MarkdownViewerScreen(content)._pages
+            assert len(pages) == 1
+            assert pages[0].strip() == message.strip()
+        assert MarkdownViewerScreen(blank)._pages == [blank]
+
     @pytest.mark.asyncio
     async def test_pagination_constants_defined(self):
         """Test that pagination constants exist."""
