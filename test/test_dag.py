@@ -1374,8 +1374,8 @@ class TestToolResultStitching:
         entries = [create_transcript_entry(d) for d in data]
         tree = build_dag_from_entries(entries)
 
-        # d's subtree dead-ends, c continues: stitch d first, then c
-        assert tree.sessions["s1"].uuids == ["a", "b", "d", "c", "e"]
+        # d's subtree dead-ends, c continues: stitch all of d first, then c
+        assert tree.sessions["s1"].uuids == ["a", "b", "d", "d2", "d3", "c", "e"]
         branch_count = sum(1 for s in tree.sessions.values() if s.is_branch)
         assert branch_count == 0
 
@@ -1500,9 +1500,100 @@ class TestInjectedEntriesUnderAParallelToolResult:
 
     def test_a_typed_prompt_under_the_result_is_still_a_continuation(self) -> None:
         """Only injected entries are the result's own; a prompt the user typed
-        there continues the conversation (variant 2, unchanged)."""
+        there continues the conversation (variant 2)."""
         uuids = self._tree(0, injected=False).sessions["s1"].uuids
-        assert uuids == ["a", "call1", "call2", "res1", "body", "att"]
+        assert uuids == ["a", "call1", "call2", "res2", "res1", "body", "att"]
+
+
+class TestParallelCallsContinuingFromAnEarlierResult:
+    """Parallel calls are recorded as a chain, each result under its own call,
+    and the session goes on from one of those results. When that isn't the
+    last call's, the later calls and their results are a dead-end side
+    subtree, and all of it belongs in the transcript.
+
+    Shape: call0 → call1 → call2 → res2
+                         → res1
+                 → res0 → next   [the session goes on]
+    """
+
+    @staticmethod
+    def _data(calls: int, goes_on_from: int) -> list[dict]:
+        day = "2025-07-01T10:"
+        data = [_make_entry("user", "a", None, day + "00:00.000Z")]
+        for n in range(calls):
+            entry = _make_entry(
+                "assistant",
+                f"call{n}",
+                f"call{n - 1}" if n else "a",
+                f"{day}01:{n:02d}.000Z",
+            )
+            entry["message"]["content"] = [
+                {"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {}}
+            ]
+            data.append(entry)
+        # The others finish last call first; the one the session goes on from
+        # comes back after them.
+        others = [n for n in reversed(range(calls)) if n != goes_on_from]
+        for second, n in enumerate([*others, goes_on_from]):
+            entry = _make_entry(
+                "user", f"res{n}", f"call{n}", f"{day}02:{second:02d}.000Z"
+            )
+            entry["message"]["content"] = [
+                {"type": "tool_result", "tool_use_id": f"t{n}", "content": "ok"}
+            ]
+            data.append(entry)
+        data.append(
+            _make_entry("assistant", "next", f"res{goes_on_from}", day + "03:00.000Z")
+        )
+        return data
+
+    @staticmethod
+    def _tree(data: list[dict]) -> SessionTree:
+        return build_dag_from_entries([create_transcript_entry(d) for d in data])
+
+    @pytest.mark.parametrize(
+        "calls, goes_on_from",
+        [(calls, n) for calls in (2, 3, 5) for n in range(calls)],
+    )
+    def test_every_call_and_result_appears_once(
+        self, calls: int, goes_on_from: int
+    ) -> None:
+        data = self._data(calls, goes_on_from)
+        tree = self._tree(data)
+        uuids = tree.sessions["s1"].uuids
+        assert sorted(uuids) == sorted(d["uuid"] for d in data)
+        assert uuids[-2:] == [f"res{goes_on_from}", "next"]
+        assert not any(line.is_branch for line in tree.sessions.values())
+
+    def test_calls_come_first_then_results_as_they_finished(self) -> None:
+        assert self._tree(self._data(3, 0)).sessions["s1"].uuids == [
+            "a", "call0", "call1", "call2", "res2", "res1", "res0", "next",
+        ]  # fmt: skip
+
+    def test_an_injected_entry_stays_behind_its_result(self) -> None:
+        """A skill's body can be stamped before the result it hangs under."""
+        data = self._data(2, 0)
+        body = _make_entry("user", "body", "res1", "2025-07-01T10:01:59.000Z")
+        body["isMeta"] = True
+        assert self._tree([*data, body]).sessions["s1"].uuids == [
+            "a", "call0", "call1", "res1", "body", "res0", "next",
+        ]  # fmt: skip
+
+    def test_on_a_branch_they_stay_on_it(self) -> None:
+        """The same turn, down the earlier of two prompts at a rewind."""
+        data = self._data(3, 0)
+        data[0]["parentUuid"] = "root"
+        tree = self._tree(
+            [
+                _make_entry("user", "root", None, "2025-07-01T09:00:00.000Z"),
+                *data,
+                _make_entry("user", "other", "root", "2025-07-01T11:00:00.000Z"),
+            ]
+        )
+        line = next(dl for dl in tree.sessions.values() if "call0" in dl.uuids)
+        assert line.is_branch
+        assert sorted(line.uuids) == sorted(d["uuid"] for d in data)
+        assert {tree.nodes[u].session_id for u in line.uuids} == {line.session_id}
 
 
 def _with_agent_id(entry: dict, agent_id: str) -> dict:

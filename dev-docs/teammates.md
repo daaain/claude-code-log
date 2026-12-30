@@ -390,8 +390,8 @@ The synthetic `{main}#agent-{agentId}` sessionId is **kept** (the
 teammate-name variant `{main}#teammate-{name}@{team}` from the plan was
 never adopted). Without the rewrite, every subagent's sidechain entries
 share the trunk's `sessionId` — `_walk_session_with_forks` then folds
-them into the trunk's DAG-line and `_collect_agent_anchors` scoops them
-all up as fake anchors, polluting the trunk.
+them into the trunk's DAG-line and `_conversation_below` stitches them
+all in as if they were the trunk's own, polluting it.
 
 But the synthetic-sessionId rewrite, on its own, does **not** make
 the rendered HTML place each subagent's content under its spawning

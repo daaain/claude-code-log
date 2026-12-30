@@ -3520,7 +3520,8 @@ def _link_async_notifications(
         ):
             continue
         if 0 <= idx < len(parent.children) and parent.children[idx] is last_msg:
-            del parent.children[idx]
+            # Its children stay: the answer isn't always the last entry
+            parent.children[idx : idx + 1] = last_msg.children
 
 
 def _async_agent_id_from_tool_result(content: ToolResultMessage) -> Optional[str]:
@@ -3700,8 +3701,9 @@ def _cleanup_sidechain_duplicates(root_messages: list[TemplateMessage]) -> None:
             else:
                 child_text = None
             if child_text and child_text == task_result_text:
-                # Drop duplicate sidechain assistant message
-                del children[i]
+                # Drop the duplicate sidechain assistant message, and adopt its
+                # children as above: the answer isn't always the last entry
+                children[i : i + 1] = child.children
                 break
 
         # Fully-collapsed nested spawn (#213 visual layer): the sub-agent's

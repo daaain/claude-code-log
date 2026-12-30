@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Tests for sidechain agent insertion and deduplication functionality."""
 
+import json
 import tempfile
 from pathlib import Path
 
+import pytest
 
-from claude_code_log.converter import load_transcript
+from claude_code_log.converter import convert_jsonl_to, load_transcript
 from claude_code_log.html.renderer import generate_html
 
 
@@ -455,3 +457,125 @@ def test_subagents_directory_structure():
         # Verify HTML generation works with subagent messages
         html = generate_html(messages, title="Test Subagents Directory")
         assert "Subagent completed the task" in html
+
+
+def _project_whose_agent_answers_ahead_of_a_call(
+    project: Path, *, background: bool
+) -> None:
+    """A sub-agent whose final answer loads before one of its calls.
+
+    The agent makes two parallel calls. One more call follows the first one's
+    result, and the answer follows the second one's:
+
+        prompt → call1 → call2 → res2 → answer
+                       → res1 → call3 → res3
+
+    The side that ends is stitched in ahead of the one that goes on, so the
+    page files ``call3`` and ``res3`` under the answer.
+    """
+
+    def entry(kind: str, uuid: str, parent: str | None, second: int, content, **extra):
+        message: dict = {"role": kind, "content": content}
+        if kind == "assistant":
+            message |= {
+                "id": f"msg_{uuid}",
+                "type": "message",
+                "model": "claude-test",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+        return {
+            "type": kind,
+            "uuid": uuid,
+            "parentUuid": parent,
+            "timestamp": f"2025-07-01T10:00:{second:02d}.000Z",
+            "isSidechain": False,
+            "userType": "external",
+            "cwd": "/work",
+            "sessionId": "s1",
+            "version": "2.0.46",
+            "message": message,
+            **extra,
+        }
+
+    def agent(kind: str, uuid: str, parent: str | None, second: int, content):
+        return entry(
+            kind, uuid, parent, second, content, isSidechain=True, agentId="abc123"
+        )
+
+    def text(body: str) -> list[dict]:
+        return [{"type": "text", "text": body}]
+
+    def call(n: int) -> list[dict]:
+        command = {"command": f"echo COMMAND-{n}"}
+        return [{"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": command}]
+
+    def result(n: int) -> list[dict]:
+        return [{"type": "tool_result", "tool_use_id": f"t{n}", "content": f"OUT-{n}"}]
+
+    answer = "THE-ANSWER"
+    spawn = {"description": "d", "prompt": "Look into it"}
+    if background:
+        returned = "Async agent launched successfully.\nagentId: abc123 (internal ID)"
+        outcome = {"isAsync": True, "status": "async_launched", "agentId": "abc123"}
+    else:
+        returned = answer
+        outcome = {"status": "completed", "agentId": "abc123", "content": text(answer)}
+    main = [
+        entry("user", "ask", None, 0, text("Please look")),
+        entry(
+            "assistant",
+            "spawn",
+            "ask",
+            1,
+            [{"type": "tool_use", "id": "task", "name": "Task", "input": spawn}],
+        ),
+        entry(
+            "user",
+            "spawned",
+            "spawn",
+            2 if background else 20,
+            [{"type": "tool_result", "tool_use_id": "task", "content": text(returned)}],
+            toolUseResult=outcome,
+        ),
+    ]
+    if background:
+        notification = (
+            "<task-notification>\n<task-id>abc123</task-id>\n"
+            "<status>completed</status>\n<summary>Done</summary>\n"
+            f"<result>{answer}</result>\n</task-notification>"
+        )
+        main.append(entry("user", "notified", "spawned", 20, notification))
+    sidechain = [
+        agent("user", "prompt", None, 3, text("Look into it")),
+        agent("assistant", "call1", "prompt", 4, call(1)),
+        agent("assistant", "call2", "call1", 5, call(2)),
+        agent("user", "res1", "call1", 6, result(1)),
+        agent("assistant", "call3", "res1", 7, call(3)),
+        agent("user", "res3", "call3", 8, result(3)),
+        agent("user", "res2", "call2", 9, result(2)),
+        agent("assistant", "answer", "res2", 10, text(answer)),
+    ]
+    for path, rows in (
+        (project / "s1.jsonl", main),
+        (project / "s1" / "subagents" / "agent-abc123.jsonl", sidechain),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("background", [False, True], ids=["task", "background"])
+def test_dropping_the_duplicate_answer_keeps_the_calls_filed_under_it(
+    tmp_path: Path, background: bool
+) -> None:
+    """The answer is on the page already, at the spawn; the calls that load
+    after it are not."""
+    project = tmp_path / "project"
+    _project_whose_agent_answers_ahead_of_a_call(project, background=background)
+    out = tmp_path / "out.html"
+    convert_jsonl_to("html", project, out, use_cache=False, silent=True)
+    html = out.read_text(encoding="utf-8")
+
+    assert html.count("THE-ANSWER") == 1
+    for n in (1, 2, 3):
+        assert html.count(f"echo COMMAND-{n}") == 1
+        assert html.count(f"OUT-{n}") == 1

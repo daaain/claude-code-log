@@ -1979,8 +1979,8 @@ class TestExperimentsWorktreesTeammates:
 
         The fixture has six ``Agent`` spawns total (wave-1 + wave-2
         alice/bob/carol). All six must survive at LOW depth — the
-        nested-spawn assistant entries are surfaced via
-        ``_collect_agent_anchors`` so the DAG walker doesn't drop
+        nested-spawn assistant entries are stitched in by
+        ``_conversation_below`` so the DAG walker doesn't drop
         them when the parent fork lands on the dead-end side.
         """
         from claude_code_log.models import RenderingDepth

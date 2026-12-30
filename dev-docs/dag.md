@@ -251,7 +251,7 @@ rung is treated as a real fork.
 |---|------|-----------|--------|
 | 1 | [Structural side-branch collapse](#1-structural-side-branch-collapse) | ≥1 structural child (Passthrough/Attachment with structural subtree), ≤1 non-structural child | Stitch structural children in chronologically; continue via the non-structural child (or end) |
 | 2 | [Stitch V1 — structural tool_result](#2-tool-result-stitching-variant-1-structural-tool_result) | Every user child's subtree is structural, or a `tool_result`'s with only injected (`isMeta`) entries; exactly one assistant child | Splice user children ahead of the assistant continuation |
-| 3 | [Stitch V2 — dead-end continuation](#3-tool-result-stitching-variant-2-dead-end-continuation) | Every assistant child's subtree dead-ends; exactly one user child continues | Splice dead-end children ahead of the continuing user child |
+| 3 | [Stitch V2 — dead-end continuation](#3-tool-result-stitching-variant-2-dead-end-continuation) | Every assistant child's subtree dead-ends; exactly one user child continues | Splice the dead-end children, and the conversation below them, ahead of the continuing user child |
 | 4 | [Live passthrough chain (V3)](#4-live-passthrough-chain-variant-3) | Exactly one passthrough child has a live subtree; all other children structural | Stitch the structural siblings in; continue through the live passthrough |
 | 5 | [Assistant continuation](#5-assistant-continuation-tool-flow-_is_continuation_fork) | Assistant parent with tool_use(s); children = assistant continuation(s) + tool_result(s) addressed to the parent's own tool ids | End chain; re-enqueue each child as a trunk *segment*; timestamp merge re-links them |
 | 6 | [Compaction replay](#6-compaction-replay) | All children share one timestamp | Follow the first child; skip the replays |
@@ -259,8 +259,7 @@ rung is treated as a real fork.
 
 Diagram conventions: "recorded" shows the DAG as written to JSONL (the
 shape that *looks like* a fork); "linearized" shows the resulting chain.
-Blue = structural entries, red = dead ends (descendants dropped to
-`skipped`), green = live continuation.
+Blue = structural entries, red = dead ends, green = live continuation.
 
 ### Helper predicates
 
@@ -387,42 +386,43 @@ that, rung 5 placed the result and body after everything that followed
 
 ### 3. Tool-result stitching, variant 2: dead-end continuation
 
-Claude Code sometimes emits a second `tool_use` that terminates without
-producing a continuation — a progress artifact. Here the `tool_result`
-for the first call **does** continue the conversation, so the dead
-`tool_use` subtree is spliced in before it.
+Parallel calls are recorded as a chain (`tool_use₁` → `tool_use₂` → …)
+with each `tool_result` under its own call, and the conversation goes on
+from one of the results. When that isn't the last call's, the later calls
+and their results form a subtree that terminates without a continuation.
+They ran all the same, so the subtree is spliced in before the
+`tool_result` that **does** continue the conversation.
 
 ```mermaid
 graph TD
     A1["A (tool_use₁)"] --> U1["U (tool_result₁)"] --> Am["A (response)"] --> rest["…"]
-    A1 --> A2["A (tool_use₂) — artifact"]
+    A1 --> A2["A (tool_use₂)"]
     A2 --> U2["U (tool_result₂)"]
     classDef dead fill:#fee,stroke:#c99
     class A2,U2 dead
 ```
 
-Linearized — the dead-end root is stitched in (its descendants go to
-`skipped`), the user child continues the chain:
+Linearized — the dead-end root and the user/assistant entries below it
+are stitched in, the user child continues the chain:
 
 ```mermaid
 graph LR
-    A1["A (tool_use₁)"] --> A2["A (tool_use₂)"] --> U1["U (tool_result₁)"] --> Am["A (response)"] --> rest["…"]
+    A1["A (tool_use₁)"] --> A2["A (tool_use₂)"] --> U2["U (tool_result₂)"] --> U1["U (tool_result₁)"] --> Am["A (response)"] --> rest["…"]
     classDef dead fill:#fee,stroke:#c99
-    class A2 dead
+    class A2,U2 dead
 ```
 
 Detection: exactly one user child has a live continuation; every
 assistant child's subtree dead-ends (`_is_subtree_dead_end`), as does
 every other user child.
 
-**Agent-anchor preservation**: parallel `Task`/`Agent` tool_uses emit
-sibling tool_result anchors whose parent assistants sit in each other's
-dead-end subtree. Before stitching, `_collect_agent_anchors` lifts two
-kinds of nodes out of dead-end subtrees back into the chain: trunk
-tool_results carrying an `agentId` (subagent attachment points) and
-assistants carrying `Task`/`Agent` tool_use blocks (nested-spawn cards).
-Without this, classifying the subtree as dead-end would detach the
-subagent sessions and hide nested Agent invocations.
+`_conversation_below` collects what is stitched in: by timestamp, except
+that an entry never sorts ahead of its parent (an injected skill body can
+be stamped before its `tool_result`). Structural entries still go to
+`skipped`. The subtree also holds the trunk `tool_result`s that subagent
+sessions attach to and the assistants carrying nested `Task`/`Agent`
+calls, so dropping it would detach those subagents too. A prompt typed on
+such a side branch and then abandoned is kept inline as well.
 
 ### 4. Live passthrough chain (Variant 3)
 
